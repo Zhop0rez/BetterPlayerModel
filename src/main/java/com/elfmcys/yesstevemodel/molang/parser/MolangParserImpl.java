@@ -23,6 +23,11 @@ public final class MolangParserImpl implements MolangParser {
     private final MolangLexer lexer;
     private final ObjectBinding binding;
 
+    // Ограничение глубины рекурсии: выражение вида ((((...)))) из модели или из сети
+    // раньше могло вызвать StackOverflowError при разборе.
+    private static final int MAX_EXPRESSION_DEPTH = 256;
+    private int depth;
+
     // the last parsed expression, returned by next()
     // we have to use Object and a flag since null is a valid value too
     private @Nullable Object current = UNSET_FLAG;
@@ -142,6 +147,23 @@ public final class MolangParserImpl implements MolangParser {
 
     @NotNull
     Expression parseCompoundExpression(
+            final @NotNull MolangLexer lexer,
+            final int lastPrecedence
+    ) throws IOException {
+        if (++depth > MAX_EXPRESSION_DEPTH) {
+            depth = 0;
+            throw new ParseException("Expression is nested too deeply.", lexer.cursor());
+        }
+        try {
+            return parseCompoundExpression0(lexer, lastPrecedence);
+        } finally {
+            if (depth > 0) {
+                depth--;
+            }
+        }
+    }
+
+    private Expression parseCompoundExpression0(
             final @NotNull MolangLexer lexer,
             final int lastPrecedence
     ) throws IOException {

@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.resource;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
 import io.netty.buffer.Unpooled;
 import rip.ysm.security.YSMByteBuf;
@@ -30,8 +31,22 @@ public class YSMBinaryDeserializer implements AutoCloseable{
     }
 
 
+    /**
+     * Old compiled .ysm files built from legacy folders keep arrow.png (the
+     * arrow projectile texture) in the player's texture list. The folder
+     * deserializer already skips it; do the same here so it is neither
+     * selectable nor stored as a player's texture. Cached format-32 copies go
+     * through this path too, so existing caches are fixed without rebuilding.
+     */
+    private void dropArrowHelperTexture() {
+        Map<String, RawYsmModel.RawTexture> textures = model.mainEntity.textures;
+        if (textures.size() < 2) return;
+        textures.keySet().removeIf(name -> textures.size() > 1
+                && ("arrow.png".equalsIgnoreCase(name) || "arrow".equalsIgnoreCase(name)));
+    }
+
     private RawYsmModel deserializeInternal(boolean closeOnExit) {
-        System.out.println("deserializing format " + format + " file...");
+        YesSteveModel.LOGGER.debug("[BPM] Deserializing format {} file", format);
         if (format < 4) {
             deserializeLegacyV1();
         } else if (format <= 15) {
@@ -39,6 +54,8 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         } else {
             deserializeModern();
         }
+
+        dropArrowHelperTexture();
 
         model.projectiles.entrySet().removeIf(entry -> { // Legacy formats may have animations without models or textures
             RawYsmModel.RawSubEntity sub = entry.getValue();
@@ -49,7 +66,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         if (closeOnExit) {
             this.reader.close();
         }
-        System.out.println("end offset: 0x" + Integer.toHexString(offset));
+        YesSteveModel.LOGGER.debug("[BPM] End offset: 0x{}", Integer.toHexString(offset));
         return model;
     }
 
@@ -65,21 +82,36 @@ public class YSMBinaryDeserializer implements AutoCloseable{
         if (format < 9 || !reader.getRawBuf().isReadable()) {
             return;
         }
-        if (format > 26) { // >26 stores a footer version number
-            model.footer.version = reader.readVarInt();
-        } else {
-            model.footer.version = format;
-        }
-        if (!reader.getRawBuf().isReadable()) return;
-        model.footer.unkInt1 = reader.readVarInt();
-        if (!reader.getRawBuf().isReadable()) return;
-        model.footer.rand = reader.readString();
-        if (!reader.getRawBuf().isReadable()) return;
-        model.footer.time = reader.readVarLong();
-        if (!reader.getRawBuf().isReadable()) return;
-        model.footer.extra = reader.readString();
-        if (format >= 24 && reader.getRawBuf().isReadable()) {
-            model.footer.unkInt2 = reader.readVarInt();
+        int footerOffset = reader.getOffset();
+        try {
+            if (format > 26) { // >26 stores a footer version number
+                model.footer.version = reader.readVarInt();
+            } else {
+                model.footer.version = format;
+            }
+            if (!reader.getRawBuf().isReadable()) return;
+            model.footer.unkInt1 = reader.readVarInt();
+            if (!reader.getRawBuf().isReadable()) return;
+            model.footer.rand = reader.readString();
+            if (!reader.getRawBuf().isReadable()) return;
+            model.footer.time = reader.readVarLong();
+            if (!reader.getRawBuf().isReadable()) return;
+            model.footer.extra = reader.readString();
+            if (format >= 24 && reader.getRawBuf().isReadable()) {
+                model.footer.unkInt2 = reader.readVarInt();
+            }
+        } catch (IndexOutOfBoundsException | IllegalArgumentException error) {
+            // Cached format-32 files from older BPM releases can end right
+            // after the model payload or use a footer layout we do not know.
+            // Footer fields are metadata only; rejecting the entire geometry
+            // here makes a valid model silently fall back to the default one.
+            reader.setOffset(footerOffset);
+            model.footer.version = 0;
+            model.footer.unkInt1 = 0;
+            model.footer.rand = "";
+            model.footer.time = 0L;
+            model.footer.extra = "";
+            model.footer.unkInt2 = 0;
         }
     }
 
@@ -423,7 +455,7 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             geoRef.sha256 = hash;
             geoRef.modelType = modelType;
             tempMainModels.add(geoRef);
-            System.out.println("Model Table Entry: ID=" + modelType + ", Hash=" + hash);
+            YesSteveModel.LOGGER.debug("[BPM] Model table entry: id={}, hash={}", modelType, hash);
         }
         assignMainModels(tempMainModels, false);
 
@@ -497,7 +529,20 @@ public class YSMBinaryDeserializer implements AutoCloseable{
             subEntity.identifier = footerNames[0];
         }
 
-        targetMap.put(subEntity.identifier, subEntity);
+        // Ключ карты только внутренний: matchIds хранятся отдельно, поэтому при
+        // совпадении первого имени даём уникальный ключ, а не затираем соседа.
+        String key = subEntity.identifier;
+        if (targetMap.containsKey(key)) {
+            int suffix = 1;
+            while (targetMap.containsKey(key + "#" + suffix)) {
+                suffix++;
+            }
+            if (subEntity.matchIds == null) {
+                subEntity.matchIds = new String[]{subEntity.identifier};
+            }
+            key = key + "#" + suffix;
+        }
+        targetMap.put(key, subEntity);
     }
 
     private RawYsmModel.RawGeometry parseModels() {

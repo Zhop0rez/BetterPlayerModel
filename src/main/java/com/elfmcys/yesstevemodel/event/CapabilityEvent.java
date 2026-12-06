@@ -145,9 +145,12 @@ public final class CapabilityEvent {
             getModelInfoCap(serverPlayer).ifPresent(cap -> {
                 if (!NetworkHandler.isPlayerConnected(serverPlayer) && !cap.isMandatory()) {
                     if (serverPlayer.tickCount == 200 || serverPlayer.tickCount == 600 || serverPlayer.tickCount == 1800) {
-                        NetworkHandler.sendToClientPlayer(new S2CVersionCheckPacket(), serverPlayer);
+                        NetworkHandler.sendToClientPlayer(new S2CVersionCheckPacket(serverPlayer), serverPlayer);
                     }
                     return;
+                }
+                if (serverPlayer.tickCount % 20 == 0) {
+                    com.elfmcys.yesstevemodel.network.UploadPermissionSync.check(serverPlayer);
                 }
                 if (cap.isDirty()) {
                     cap.getAnimSync().updateAndSync(serverPlayer, false, bool);

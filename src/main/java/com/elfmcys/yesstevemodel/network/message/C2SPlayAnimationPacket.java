@@ -56,7 +56,7 @@ public class C2SPlayAnimationPacket {
         if (ctx.isServerSide()) {
             ctx.enqueueWork(() -> {
                 ServerPlayer sender = ctx.getSender();
-                if (sender == null) {
+                if (sender == null || !com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.tryAcquire(sender, com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.Kind.PLAY_ANIMATION)) {
                     return;
                 }
                 handleCapability(message, sender);

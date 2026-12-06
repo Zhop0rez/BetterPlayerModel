@@ -43,6 +43,23 @@ public class BoneAnimationQueue {
 
     public final PredicateBasedController.TransformProviderRecord transformProviderRecord;
 
+    // Переиспользуемые точки ключевых кадров (раньше - new KeyFramePoint на каждую кость каждый кадр).
+    private KeyFramePoint rotationPoint;
+    private KeyFramePoint positionPoint;
+    private KeyFramePoint scalePoint;
+
+    public KeyFramePoint updateRotationPoint(float currentTick, BoneKeyFrame keyFrame, com.elfmcys.yesstevemodel.geckolib3.core.controller.AnimationControllerContext context) {
+        return rotationPoint = rotationPoint == null ? new KeyFramePoint(currentTick, keyFrame, context) : rotationPoint.reset(currentTick, keyFrame);
+    }
+
+    public KeyFramePoint updatePositionPoint(float currentTick, BoneKeyFrame keyFrame, com.elfmcys.yesstevemodel.geckolib3.core.controller.AnimationControllerContext context) {
+        return positionPoint = positionPoint == null ? new KeyFramePoint(currentTick, keyFrame, context) : positionPoint.reset(currentTick, keyFrame);
+    }
+
+    public KeyFramePoint updateScalePoint(float currentTick, BoneKeyFrame keyFrame, com.elfmcys.yesstevemodel.geckolib3.core.controller.AnimationControllerContext context) {
+        return scalePoint = scalePoint == null ? new KeyFramePoint(currentTick, keyFrame, context) : scalePoint.reset(currentTick, keyFrame);
+    }
+
     public BoneAnimationQueue(BoneTopLevelSnapshot snapshot) {
         this.topLevelSnapshot = snapshot;
         this.controllerSnapshot = new BoneSnapshot(snapshot.bone);

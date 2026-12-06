@@ -14,8 +14,9 @@ public class S2CVersionCheckPacket {
     private final boolean oysmServer;
     private final boolean allowUpload;
 
-    public S2CVersionCheckPacket() {
-        this(NetworkHandler.VERSION, true, ServerModelManager.isModelUploadAllowed());
+    public S2CVersionCheckPacket(net.minecraft.server.level.ServerPlayer player) {
+        this(NetworkHandler.VERSION, true, ServerModelManager.isModelUploadAllowed(player));
+        com.elfmcys.yesstevemodel.network.UploadPermissionSync.onSent(player, this.allowUpload);
     }
 
     private S2CVersionCheckPacket(String version, boolean oysmServer, boolean allowUpload) {
@@ -58,7 +59,8 @@ public class S2CVersionCheckPacket {
         buf.writeBoolean(message.allowUpload);
     }
 
-    public static void handle(S2CVersionCheckPacket message, PacketContext ctx) { com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("Received S2CVersionCheckPacket!");
+    public static void handle(S2CVersionCheckPacket message, PacketContext ctx) {
+        com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.debug("Received S2CVersionCheckPacket");
         ctx.enqueueWork(() -> {
             ClientModelManager.setOysmServer(message.oysmServer);
             ClientModelManager.setAllowUpload(message.allowUpload);

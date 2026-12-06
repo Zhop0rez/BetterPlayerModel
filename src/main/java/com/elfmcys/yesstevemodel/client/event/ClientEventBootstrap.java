@@ -13,7 +13,8 @@ import net.fabricmc.api.Environment;
 
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 import net.minecraft.world.entity.player.Player;
-import com.elfmcys.yesstevemodel.capability.fabric.client.PlayerCapabilityClientStore;
+import com.elfmcys.yesstevemodel.capability.PlayerCapability;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 
 @Environment(EnvType.CLIENT)
 public final class ClientEventBootstrap {
@@ -21,10 +22,23 @@ public final class ClientEventBootstrap {
     private ClientEventBootstrap() {
     }
 
+    private static final long UNLOADED_CAPABILITY_GRACE_MS = 60_000L;
+    private static int pruneTicks;
+
     public static void register() {
         ClientEntityEvents.ENTITY_UNLOAD.register((entity, level) -> {
             if (entity instanceof Player player) {
-                PlayerCapabilityClientStore.remove(player);
+                PlayerCapability.onEntityUnload(player);
+            } else {
+                // Раньше записи транспорта/снарядов не удалялись никогда: каждая стрела оставалась в памяти.
+                com.elfmcys.yesstevemodel.capability.fabric.client.ProjectileCapabilityClientStore.remove(entity.getUUID());
+                com.elfmcys.yesstevemodel.capability.fabric.client.VehicleCapabilityClientStore.remove(entity.getUUID());
+            }
+        });
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (++pruneTicks >= 200) {
+                pruneTicks = 0;
+                PlayerCapability.pruneUnloaded(UNLOADED_CAPABILITY_GRACE_MS);
             }
         });
 

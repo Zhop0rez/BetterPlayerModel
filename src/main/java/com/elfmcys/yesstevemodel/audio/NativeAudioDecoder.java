@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.audio;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.Unpooled;
 import org.gagravarr.ogg.OggFile;
@@ -56,7 +57,7 @@ public class NativeAudioDecoder {
 
         } catch (Exception e) {
             destroyEngines();
-            e.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
             return false;
         }
     }
@@ -110,14 +111,14 @@ public class NativeAudioDecoder {
                         opusPcmBuffer.limit(totalShorts * 2);
                     }
                 } catch (Exception ex) {
-                    System.err.println("Opus decode error on valid payload: " + ex.getMessage());
+                    YesSteveModel.LOGGER.debug("[BPM] Opus decode error on valid payload: {}", ex.getMessage());
                 }
             }
 
             return monoSamplesGenerated * 2;
 
         } catch (Exception e) {
-            e.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
             return -100;
         }
     }
@@ -136,7 +137,7 @@ public class NativeAudioDecoder {
         try {
             if (this.opusFile != null) this.opusFile.close();
             if (this.oggFile != null) this.oggFile.close();
-        } catch (Throwable ex) {ex.printStackTrace();}
+        } catch (Throwable ex) {YesSteveModel.LOGGER.error("[BPM] Unexpected error", ex);}
         this.opusDecoder = null;
         this.opusFile = null;
         this.oggFile = null;

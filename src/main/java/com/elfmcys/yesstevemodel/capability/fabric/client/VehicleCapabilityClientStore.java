@@ -19,6 +19,10 @@ public final class VehicleCapabilityClientStore {
         return Optional.of(STORE.computeIfAbsent(entity.getUUID(), uuid -> new VehicleCapability(entity)));
     }
 
+    public static void remove(UUID uuid) {
+        STORE.remove(uuid);
+    }
+
     public static void clear() {
         STORE.clear();
     }

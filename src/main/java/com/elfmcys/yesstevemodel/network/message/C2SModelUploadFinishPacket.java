@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.network.message;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.model.ServerModelManager;
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
 import com.elfmcys.yesstevemodel.util.YSMThreadPool;
@@ -33,7 +34,7 @@ public record C2SModelUploadFinishPacket(long uploadId) {
                         sendResult.run();
                     }
                 } catch (Throwable t) {
-                    t.printStackTrace();
+                    YesSteveModel.LOGGER.error("[BPM] Unexpected error", t);
                     MinecraftServer server = GameInstance.getServer();
                     Runnable sendResult = () -> NetworkHandler.sendToClientPlayer(new S2CModelUploadResultPacket(message.uploadId, (byte) 2, "null", 0L, 0L, "Server error: " + t.toString()), sender);
                     if (server != null) {
