@@ -30,6 +30,8 @@ public final class YesModelUtils {
     private static final int MAX_LEGACY_STRING_BYTES = 1024 * 1024;
     private static final int MAX_LEGACY_FILE_BYTES = 128 * 1024 * 1024;
     private static final int MAX_LEGACY_KEY_BYTES = 64 * 1024;
+    private static final long MAX_LEGACY_TOTAL_BYTES = 512L * 1024L * 1024L;
+    private static final int MAX_LEGACY_ENTRIES = 4096;
 
     public static int getYsmCryptoVersion(byte[] fileData) {
         if (fileData == null || fileData.length < 8) {
@@ -68,6 +70,7 @@ public final class YesModelUtils {
             return Collections.emptyMap();
         }
         byte[] data = FileUtils.readFileToByteArray(ysmFile);
+        if (data.length < 24) return Collections.emptyMap();
         int head = ByteInteger.bytes2Int(data, 0);
         int version = ByteInteger.bytes2Int(data, 4);
         return inputInternal(data, head, version);
@@ -89,17 +92,30 @@ public final class YesModelUtils {
 
         Map<String, byte[]> outputs = Maps.newHashMap();
         ByteArrayInputStream tmp = new ByteArrayInputStream(modelFilesData);
+        long totalBytes = 0;
+        int entries = 0;
         while (tmp.available() > 0) {
             try {
+                if (++entries > MAX_LEGACY_ENTRIES) {
+                    throw new IOException("Too many legacy model entries");
+                }
                 Pair<String, byte[]> ysmFileData;
                 if (version == VERSION) {
                     ysmFileData = ysmToFile(tmp);
                 } else {
                     ysmFileData = ysmToFileNew(tmp);
                 }
+                totalBytes += ysmFileData.right().length;
+                if (totalBytes > MAX_LEGACY_TOTAL_BYTES) {
+                    throw new IOException("Legacy model exceeds the total size limit");
+                }
                 outputs.put(ysmFileData.left(), ysmFileData.right());
             } catch (GeneralSecurityException | DataFormatException | IOException e) {
-                e.printStackTrace();
+                // После ошибки позиция в потоке недостоверна (а при нехватке байт
+                // readBytes её вообще не сдвигает), поэтому продолжать цикл нельзя:
+                // раньше это давало бесконечный цикл на любом битом legacy-файле.
+                com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.warn("[BPM] Stopped reading corrupted legacy model data: {}", e.toString());
+                break;
             }
         }
         return outputs;

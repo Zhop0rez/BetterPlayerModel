@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.client.entity;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.client.animation.debug.AnimationFrameProfiler;
 import com.elfmcys.yesstevemodel.config.GeneralConfig;
 import it.unimi.dsi.fastutil.objects.ObjectListIterator;
@@ -68,7 +69,7 @@ public class EntityRenderCache {
             try {
                 it.next().awaitAsyncResult();
             } catch (Throwable th) {
-                th.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", th);
             }
         }
         strongRefs.clear();

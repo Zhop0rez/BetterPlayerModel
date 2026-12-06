@@ -269,7 +269,7 @@ public class ClientModelManager {
         System.arraycopy(decryptedBuffer, decryptedBuffer.length - 56, key1, 0, 56);
         syncStep = 2;
 
-        YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Received Packet 01 from server. Handshake initiated. Public key decrypted. Exchanged Key1.");
+        YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Received Packet 01 from server. Handshake initiated. Public key decrypted. Exchanged Key1.");
         onSyncProgress(-1); // Preparing GUI stage
 
         int garbageLen = 16 + SECURE_RANDOM.nextInt(48);
@@ -284,7 +284,7 @@ public class ClientModelManager {
             YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), key1, true);
             lastKey = result.nextKey();
 
-            YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Sent Packet 02 (Pong) to server. Packet size: {} bytes.", result.data().length);
+            YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Sent Packet 02 (Pong) to server. Packet size: {} bytes.", result.data().length);
             sendModelFile(ByteBuffer.wrap(result.data()));
         }
     }
@@ -389,7 +389,9 @@ public class ClientModelManager {
                 YesSteveModel.LOGGER.info("[BPM] Model is already downloading: " + ctx.uuid + " -> Skipping request.");
             } else {
                 YesSteveModel.LOGGER.info("[BPM] Cache MISS or Invalid: " + ctx.uuid + " -> Requesting...");
-                modelsToRequest.add(mHash);
+                // Один хэш у нескольких записей каталога (одинаковый файл под разными ID): запрашиваем один раз,
+                // иначе ожидаемых ответов больше, чем пришлёт сервер, и синхронизация не завершается.
+                if (!modelsToRequest.contains(mHash)) modelsToRequest.add(mHash);
             }
         }
 
@@ -524,17 +526,35 @@ public class ClientModelManager {
             throw new IOException("Invalid server model chunk: offset=" + chunkOffset + ", length=" + chunkLength + ", total=" + totalSize);
         }
 
-        // Initialize buffer on first reception
+        // Чанки приходят строго по порядку (TCP + один поток передачи на сервере). Считаем полученные
+        // байты по позиции, а не суммой длин: повторный/дублирующий чанк больше не "добивает" счётчик
+        // и не завершает модель с дырами в буфере.
         if (ctx.fileBuffer == null) {
+            if (chunkOffset != 0) {
+                YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Ignoring stray chunk at offset {} for model '{}'", chunkOffset, ctx.modelId);
+                return;
+            }
             ctx.fileBuffer = new byte[totalSize];
             ctx.totalSize = totalSize;
             ctx.bytesReceived = 0;
         } else if (ctx.totalSize != totalSize) {
+            ctx.fileBuffer = null;
+            ctx.bytesReceived = 0;
             throw new IOException("Server model size changed during transfer");
         }
 
+        if (chunkOffset < ctx.bytesReceived) {
+            // Дубликат уже принятых данных (например, сервер начал ту же передачу повторно).
+            return;
+        }
+        if (chunkOffset > ctx.bytesReceived) {
+            ctx.fileBuffer = null;
+            ctx.bytesReceived = 0;
+            throw new IOException("Missing server model data: expected offset " + ctx.bytesReceived + ", got " + chunkOffset);
+        }
+
         buf.getRawBuf().readBytes(ctx.fileBuffer, chunkOffset, chunkLength);
-        ctx.bytesReceived += chunkLength;
+        ctx.bytesReceived = chunkOffset + chunkLength;
         YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Received model chunk offset {}/{} ({} bytes) for model '{}' (hash: {})", chunkOffset, totalSize, chunkLength, ctx.modelId, uuid);
 
         if (ctx.bytesReceived >= totalSize) {
@@ -554,11 +574,16 @@ public class ClientModelManager {
                     String legitFileName = YSMClientCache.generateCacheFileName(hash1, hash2, clientKey);
                     File outFile = new File(cacheDir, legitFileName);
 
-                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                        fos.write(cachedFileData);
+                    // Атомарная запись: при вылете игры не остаётся обрезанного файла кэша.
+                    java.nio.file.Path tmpPath = new File(cacheDir, legitFileName + ".tmp").toPath();
+                    java.nio.file.Files.write(tmpPath, cachedFileData);
+                    try {
+                        java.nio.file.Files.move(tmpPath, outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                        java.nio.file.Files.move(tmpPath, outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     }
 
-                    YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Downloaded & Cached model: " + ctx.modelId + " -> " + outFile.getAbsolutePath());
+                    YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Downloaded & Cached model: " + ctx.modelId + " -> " + outFile.getAbsolutePath());
                     LazyModelAssembly lazyAssembly = new LazyModelAssembly(ctx.modelId, outFile, clientKey, ctx.isAuth);
                     pendingModelQueue.add(Pair.of(lazyAssembly, ctx.modelId));
                     touchModel(ctx.modelId);
@@ -663,7 +688,7 @@ public class ClientModelManager {
             try {
                 l.onSyncBegin();
             } catch (Throwable t) {
-                t.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", t);
             }
         });
     }
@@ -892,7 +917,7 @@ public class ClientModelManager {
             try {
                 consumer.accept(it.next());
             } catch (Throwable th) {
-                th.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", th);
             }
         }
     }
@@ -921,7 +946,7 @@ public class ClientModelManager {
                 NetworkHandler.sendToServer(new C2SModelSyncPayload(byteBuffer));
                 return;
             } catch (Exception e) {
-                e.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
                 return;
             }
         }
@@ -932,7 +957,7 @@ public class ClientModelManager {
         try {
             connection.send(NetworkHandler.toServerboundPacket(new C2SModelSyncPayload(byteBuffer)));
         } catch (Exception e2) {
-            e2.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e2);
         }
     }
 
@@ -1582,7 +1607,7 @@ public class ClientModelManager {
         }
 
         public void setState(SyncState syncState) {
-            System.out.println("Sync state: " + syncState);
+            YesSteveModel.LOGGER.debug("[BPM] Sync state: {}", syncState);
             this.currentState = syncState;
             this.totalModels = -1;
             this.syncedModels = -1;

@@ -97,14 +97,30 @@ public final class NativeLibLoader {
         boolean isX86_64 = SystemUtils.OS_ARCH.equals("amd64") || SystemUtils.OS_ARCH.equals("x86_64");
         boolean isAarch64 = SystemUtils.OS_ARCH.equals("aarch64");
 
+        String arch = SystemUtils.OS_ARCH == null ? "" : SystemUtils.OS_ARCH;
+        boolean isX86 = arch.equals("x86") || arch.matches("i[3-6]86");
+
         if (SystemUtils.IS_OS_WINDOWS) {
-            return isX86_64 ? TargetPlatform.WINDOWS_X64 : TargetPlatform.WINDOWS_X86;
+            if (isX86_64) return TargetPlatform.WINDOWS_X64;
+            if (isX86) return TargetPlatform.WINDOWS_X86;
+            // Раньше на Windows ARM64 грузилась x86-DLL и падала с непонятной ошибкой.
+            logNoNativeBuild("windows-" + arch);
+            return null;
         }
 
         if (SystemUtils.IS_OS_LINUX) {
             LibcType libc = detectLibcType();
-            if (libc == LibcType.GNU) return isX86_64 ? TargetPlatform.LINUX_X64 : null;
-            if (libc == LibcType.BIONIC) return isAarch64 ? TargetPlatform.ANDROID_ARM64 : null;
+            if (libc == LibcType.GNU) {
+                if (isX86_64) return TargetPlatform.LINUX_X64;
+                logNoNativeBuild("linux-" + arch);
+                return null;
+            }
+            if (libc == LibcType.BIONIC) {
+                if (isAarch64) return TargetPlatform.ANDROID_ARM64;
+                logNoNativeBuild("android-" + arch);
+                return null;
+            }
+            logNoNativeBuild("linux-" + arch + " (non-glibc, e.g. musl/Alpine)");
             setUnsupportedPlatformError("Linux (Unknown Libc)");
             return null;
         }
@@ -118,6 +134,10 @@ public final class NativeLibLoader {
 
         setUnsupportedPlatformError(SystemUtils.OS_NAME + " " + SystemUtils.OS_ARCH);
         return null;
+    }
+
+    private static void logNoNativeBuild(String platform) {
+        YesSteveModel.LOGGER.warn("[BPM] No native library build for {}. Using the pure Java (CPU) path: models work, but parsing/rendering is slower.", platform);
     }
 
     private static boolean loadNativeLib(String path) {

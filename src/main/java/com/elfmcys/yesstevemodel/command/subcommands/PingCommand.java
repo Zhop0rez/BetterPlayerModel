@@ -25,7 +25,7 @@ public class PingCommand {
         ServerPlayer playerOrException = context.getSource().getPlayerOrException();
         playerOrException.sendSystemMessage(Component.translatable("message.better_player_model.client.ping_result", Platform.getMod(YesSteveModel.MOD_ID).getVersion()));
         if (!NetworkHandler.isPlayerConnected(playerOrException)) {
-            NetworkHandler.sendToClientPlayer(new S2CVersionCheckPacket(), playerOrException);
+            NetworkHandler.sendToClientPlayer(new S2CVersionCheckPacket(playerOrException), playerOrException);
             return Command.SINGLE_SUCCESS;
         }
         return Command.SINGLE_SUCCESS;
