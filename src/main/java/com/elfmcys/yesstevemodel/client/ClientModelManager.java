@@ -118,9 +118,16 @@ public class ClientModelManager {
     private static final WeakHashMap<IGuiWidget, Object> guiWidgets = new WeakHashMap<>();
     private static final Set<String> localOnlyModelIds = ConcurrentHashMap.newKeySet();
     private static final Set<String> knownServerModelIds = ConcurrentHashMap.newKeySet();
+    /** Canonical (case-insensitive, slash-normalized) ID -> protocol ID from the server. */
+    private static final ConcurrentHashMap<String, String> knownServerModelIdsByCanonicalId = new ConcurrentHashMap<>();
+    /** Server upload normalization -> protocol ID, only when that normalization is unique. */
+    private static final ConcurrentHashMap<String, String> knownServerModelIdsByUploadId = new ConcurrentHashMap<>();
+    private static final Set<String> ambiguousServerUploadIds = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<String, LocalModelSource> localModelSources = new ConcurrentHashMap<>();
     private static final AtomicBoolean localReloadInProgress = new AtomicBoolean(false);
     private static final AtomicBoolean localModelsLoadedOnce = new AtomicBoolean(false);
+    /** True only after this connection supplied its authoritative full model catalog. */
+    private static final AtomicBoolean serverCatalogReceived = new AtomicBoolean(false);
     private static final SyncStatus syncState = new SyncStatus();
     private static volatile boolean isOysmServer = false;
     private static volatile boolean allowUpload = false;
@@ -276,7 +283,7 @@ public class ClientModelManager {
         System.arraycopy(decryptedBuffer, decryptedBuffer.length - 56, key1, 0, 56);
         syncStep = 2;
 
-        YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Received Packet 01 from server. Handshake initiated. Public key decrypted. Exchanged Key1.");
+        YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Received Packet 01 from server. Handshake initiated. Public key decrypted. Exchanged Key1.");
         onSyncProgress(-1); // Preparing GUI stage
 
         int garbageLen = 16 + SECURE_RANDOM.nextInt(48);
@@ -291,7 +298,7 @@ public class ClientModelManager {
             YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), key1, true);
             lastKey = result.nextKey();
 
-            YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Sent Packet 02 (Pong) to server. Packet size: {} bytes.", result.data().length);
+            YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Sent Packet 02 (Pong) to server. Packet size: {} bytes.", result.data().length);
             sendModelFile(ByteBuffer.wrap(result.data()));
         }
     }
@@ -339,11 +346,16 @@ public class ClientModelManager {
         cachedModelHashes.clear();
 
         Set<String> validServerModelIds = new HashSet<>();
+        Set<String> catalogModelIds = new HashSet<>();
         List<String> previousModelIds = new ArrayList<>();
         List<String> updatedModelIds = new ArrayList<>();
         List<Boolean> isModelReadyList = new ArrayList<>();
         if (!partialSync) {
             knownServerModelIds.clear();
+            knownServerModelIdsByCanonicalId.clear();
+            knownServerModelIdsByUploadId.clear();
+            ambiguousServerUploadIds.clear();
+            serverCatalogReceived.set(false);
         }
 
         for (int i = 0; i < unkSize; i++) {
@@ -359,7 +371,18 @@ public class ClientModelManager {
             int version = buf.readVarInt(); // For models whose folder is not encrypted, defaults to 65535
 
             ServerModelContext ctx = new ServerModelContext(hash1, hash2, modelId, isAuth, isCustomSkinModel, version);
-            if (isBuiltinModelId(modelId)) {
+            String canonicalModelId = normalizeLocalModelId(modelId);
+            // Older server metadata can preserve case while the local folder scanner
+            // normalizes it.  Register both spellings before filtering aliases so the
+            // scanner cannot add the same model beside its server counterpart.
+            knownServerModelIds.add(modelId);
+            knownServerModelIdsByCanonicalId.putIfAbsent(canonicalModelId, modelId);
+            registerServerUploadId(modelId);
+            // The selector and switch packets are keyed by model ID.  Suppress only a
+            // repeated ID: the same archive hash can legitimately be published under
+            // several distinct filenames (for example repo/1fda... and unknown/-小空).
+            // Collapsing those by hash made a valid local-world card disappear.
+            if (BUILTIN_MODEL_ID.equals(canonicalModelId)) {
                 // The client always ships its own "default"; a server entry with the
                 // same ID (usually an accidental upload of a local "default" folder)
                 // would shadow it and break every fallback that relies on it.
@@ -367,19 +390,32 @@ public class ClientModelManager {
                 incrementSyncProgress();
                 continue;
             }
+            if (!catalogModelIds.add(canonicalModelId)) {
+                YesSteveModel.LOGGER.warn("[BPM] Ignoring duplicate server catalog entry: {} ({})", modelId, ctx.uuid);
+                continue;
+            }
             ServerModelContext existing = serverModels.putIfAbsent(ctx.uuid, ctx);
             if (existing != null) {
                 ctx = existing;
             }
             validServerModelIds.add(modelId);
-            knownServerModelIds.add(modelId);
-            localOnlyModelIds.remove(modelId);
-            localModelSources.remove(modelId);
+            // A model-selection screen can open in the small interval before the BPM
+            // handshake finishes.  In that case a local lazy task may already exist for
+            // this exact ID.  The server catalog is authoritative for matching IDs, so
+            // remove that queued local task and force its cached server counterpart in.
+            boolean replacingLocalModel = localOnlyModelIds.remove(canonicalModelId);
+            localModelSources.remove(canonicalModelId);
+            if (replacingLocalModel) {
+                pendingModelQueue.removeIf(entry -> canonicalModelId.equals(entry.getRight()));
+                YesSteveModel.LOGGER.info("[BPM] Server catalog replaced pre-handshake local model: {}", canonicalModelId);
+            }
 
             File cachedFile = localCacheMap.get(ctx.uuid);
             boolean isFileValid = YSMClientCache.verifyFileContent(cachedFile, hash1, hash2, FIXED_CACHE_KEY);
 
-            boolean alreadyInMemory = modelAssemblyMap != null && modelAssemblyMap.containsKey(modelId);
+            boolean alreadyInMemory = !replacingLocalModel
+                    && modelAssemblyMap != null
+                    && modelAssemblyMap.containsKey(modelId);
 
             if (isFileValid) {
                 YesSteveModel.LOGGER.info("[BPM] Cache HIT & Validated: " + ctx.uuid);
@@ -389,7 +425,7 @@ public class ClientModelManager {
                     isModelReadyList.add(isAuth);
                     incrementSyncProgress();
                 } else {
-                    LazyModelAssembly lazyAssembly = new LazyModelAssembly(modelId, cachedFile, FIXED_CACHE_KEY, isAuth);
+                    LazyModelAssembly lazyAssembly = new LazyModelAssembly(modelId, cachedFile, FIXED_CACHE_KEY, isAuth, currentSession);
                     pendingModelQueue.add(Pair.of(lazyAssembly, modelId));
                     incrementSyncProgress();
                 }
@@ -397,7 +433,9 @@ public class ClientModelManager {
                 YesSteveModel.LOGGER.info("[BPM] Model is already downloading: " + ctx.uuid + " -> Skipping request.");
             } else {
                 YesSteveModel.LOGGER.info("[BPM] Cache MISS or Invalid: " + ctx.uuid + " -> Requesting...");
-                modelsToRequest.add(mHash);
+                // Один хэш у нескольких записей каталога (одинаковый файл под разными ID): запрашиваем один раз,
+                // иначе ожидаемых ответов больше, чем пришлёт сервер, и синхронизация не завершается.
+                if (!modelsToRequest.contains(mHash)) modelsToRequest.add(mHash);
             }
         }
 
@@ -442,11 +480,39 @@ public class ClientModelManager {
             parsedPacks.add(new ModelPackData(folderPath, folderName, folderDesc, iconTexture, languageData));
         }
 
-        if (!partialSync && !parsedPacks.isEmpty()) {
+        // A full catalog is authoritative even when it contains no pack entries.  Keeping
+        // the previous map in that case leaves ghost folders in an already-open selector.
+        if (!partialSync) {
             onModelPacksReceived(parsedPacks.toArray(new ModelPackData[0]));
+            // Local-only models may now be loaded safely: loadLocalModel filters IDs
+            // present in this completed server catalog, while unique local models stay
+            // selectable and available for a permitted upload.
+            serverCatalogReceived.set(true);
         }
 
         List<String> modelsToRemove = new ArrayList<>();
+        if (!partialSync) {
+            // The server normalizes upload IDs (for example "femme soule" becomes
+            // "femme_soule"), while the local scanner intentionally keeps the
+            // original folder name.  Reconcile the whole local set only after the
+            // complete catalog is known, otherwise both spellings can survive and
+            // create two cards for one server model.
+            Set<String> supersededLocalIds = new HashSet<>();
+            for (String localModelId : localOnlyModelIds) {
+                if (findKnownServerModelId(localModelId) != null) {
+                    supersededLocalIds.add(localModelId);
+                }
+            }
+            if (!supersededLocalIds.isEmpty()) {
+                localOnlyModelIds.removeAll(supersededLocalIds);
+                for (String localModelId : supersededLocalIds) {
+                    localModelSources.remove(localModelId);
+                    pendingModelQueue.removeIf(entry -> localModelId.equals(entry.getRight()));
+                }
+                modelsToRemove.addAll(supersededLocalIds);
+                YesSteveModel.LOGGER.info("[BPM] Server catalog superseded {} local model aliases.", supersededLocalIds.size());
+            }
+        }
         if (!partialSync && modelAssemblyMap != null) {
             for (String loadedId : modelAssemblyMap.keySet()) {
                 if ("default".equals(loadedId)) continue;
@@ -535,17 +601,35 @@ public class ClientModelManager {
             throw new IOException("Invalid server model chunk: offset=" + chunkOffset + ", length=" + chunkLength + ", total=" + totalSize);
         }
 
-        // Initialize buffer on first reception
+        // Чанки приходят строго по порядку (TCP + один поток передачи на сервере). Считаем полученные
+        // байты по позиции, а не суммой длин: повторный/дублирующий чанк больше не "добивает" счётчик
+        // и не завершает модель с дырами в буфере.
         if (ctx.fileBuffer == null) {
+            if (chunkOffset != 0) {
+                YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Ignoring stray chunk at offset {} for model '{}'", chunkOffset, ctx.modelId);
+                return;
+            }
             ctx.fileBuffer = new byte[totalSize];
             ctx.totalSize = totalSize;
             ctx.bytesReceived = 0;
         } else if (ctx.totalSize != totalSize) {
+            ctx.fileBuffer = null;
+            ctx.bytesReceived = 0;
             throw new IOException("Server model size changed during transfer");
         }
 
+        if (chunkOffset < ctx.bytesReceived) {
+            // Дубликат уже принятых данных (например, сервер начал ту же передачу повторно).
+            return;
+        }
+        if (chunkOffset > ctx.bytesReceived) {
+            ctx.fileBuffer = null;
+            ctx.bytesReceived = 0;
+            throw new IOException("Missing server model data: expected offset " + ctx.bytesReceived + ", got " + chunkOffset);
+        }
+
         buf.getRawBuf().readBytes(ctx.fileBuffer, chunkOffset, chunkLength);
-        ctx.bytesReceived += chunkLength;
+        ctx.bytesReceived = chunkOffset + chunkLength;
         YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Received model chunk offset {}/{} ({} bytes) for model '{}' (hash: {})", chunkOffset, totalSize, chunkLength, ctx.modelId, uuid);
 
         if (ctx.bytesReceived >= totalSize) {
@@ -566,11 +650,16 @@ public class ClientModelManager {
                     String legitFileName = YSMClientCache.generateCacheFileName(hash1, hash2, FIXED_CACHE_KEY);
                     File outFile = new File(cacheDir, legitFileName);
 
-                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                        fos.write(cachedFileData);
+                    // Атомарная запись: при вылете игры не остаётся обрезанного файла кэша.
+                    java.nio.file.Path tmpPath = new File(cacheDir, legitFileName + ".tmp").toPath();
+                    java.nio.file.Files.write(tmpPath, cachedFileData);
+                    try {
+                        java.nio.file.Files.move(tmpPath, outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                        java.nio.file.Files.move(tmpPath, outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     }
 
-                    YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Downloaded & Cached model: " + ctx.modelId + " -> " + outFile.getAbsolutePath());
+                    YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Downloaded & Cached model: " + ctx.modelId + " -> " + outFile.getAbsolutePath());
                     LazyModelAssembly lazyAssembly = new LazyModelAssembly(ctx.modelId, outFile, FIXED_CACHE_KEY, ctx.isAuth);
                     pendingModelQueue.add(Pair.of(lazyAssembly, ctx.modelId));
                     touchModel(ctx.modelId);
@@ -648,12 +737,39 @@ public class ClientModelManager {
         pendingModelQueue.clear();
         syncSessionId.incrementAndGet();
 
+        // A disconnect changes the authority for every non-default model.  Keeping
+        // the old registry here made models from an integrated server remain visible
+        // when joining Paper or a vanilla server; a later local scan then added a
+        // second instance of the same card.  Retain only the built-in default model.
+        Map<String, ModelAssembly> oldModelAssemblyMap = modelAssemblyMap;
+        ModelAssembly defaultModel = builtinDefaultModel;
+        if (defaultModel == null) {
+            ModelAssembly mapped = oldModelAssemblyMap == null ? null : oldModelAssemblyMap.get("default");
+            defaultModel = mapped instanceof LazyModelAssembly ? null : mapped;
+        }
+        Object2ReferenceOpenHashMap<String, ModelAssembly> freshModelAssemblyMap = new Object2ReferenceOpenHashMap<>();
+        if (defaultModel != null) {
+            freshModelAssemblyMap.put("default", defaultModel);
+        }
+        modelAssemblyMap = freshModelAssemblyMap;
+        localModelContext = defaultModel;
+        if (oldModelAssemblyMap != null) {
+            for (Map.Entry<String, ModelAssembly> entry : oldModelAssemblyMap.entrySet()) {
+                if (!"default".equals(entry.getKey())) {
+                    releaseModelAssembly(entry.getValue());
+                }
+            }
+        }
+
         currentCacheFolderName = null;
         pendingModelsCount.set(0);
         cachedModelHashes.clear();
 
         serverModels.clear();
         knownServerModelIds.clear();
+        knownServerModelIdsByCanonicalId.clear();
+        knownServerModelIdsByUploadId.clear();
+        ambiguousServerUploadIds.clear();
 
         Map<String, ModelPackData> oldPreviews = modelPackMap;
         if (oldPreviews != null && !oldPreviews.isEmpty()) {
@@ -672,6 +788,9 @@ public class ClientModelManager {
         pendingModelQueue.clear();
         localOnlyModelIds.clear();
         localModelSources.clear();
+        localReloadInProgress.set(false);
+        localModelsLoadedOnce.set(false);
+        serverCatalogReceived.set(false);
         modelLastUsedAt.clear();
         gpuCacheTrimmedModels.clear();
 
@@ -679,9 +798,18 @@ public class ClientModelManager {
             try {
                 l.onSyncBegin();
             } catch (Throwable t) {
-                t.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", t);
             }
         });
+    }
+
+    /** Whether work created for a connection is still allowed to publish results. */
+    public static boolean isCurrentSyncSession(int sessionId) {
+        return syncSessionId.get() == sessionId;
+    }
+
+    public static int getCurrentSyncSessionId() {
+        return syncSessionId.get();
     }
 
     public static SyncStatus getSyncStatus() {
@@ -712,8 +840,36 @@ public class ClientModelManager {
         if (modelId == null || knownServerModelIds.contains(modelId)) {
             return modelId;
         }
-        String normalized = normalizeUploadedModelId(modelId);
-        return normalized != null && knownServerModelIds.contains(normalized) ? normalized : modelId;
+        String serverModelId = findKnownServerModelId(modelId);
+        return serverModelId == null ? modelId : serverModelId;
+    }
+
+    @Nullable
+    private static String findKnownServerModelId(String modelId) {
+        if (modelId == null) {
+            return null;
+        }
+        String serverModelId = knownServerModelIdsByCanonicalId.get(normalizeLocalModelId(modelId));
+        if (serverModelId != null) {
+            return serverModelId;
+        }
+        String uploadId = normalizeUploadedModelId(modelId);
+        if (uploadId == null || ambiguousServerUploadIds.contains(uploadId)) {
+            return null;
+        }
+        return knownServerModelIdsByUploadId.get(uploadId);
+    }
+
+    private static void registerServerUploadId(String modelId) {
+        String uploadId = normalizeUploadedModelId(modelId);
+        if (uploadId == null || ambiguousServerUploadIds.contains(uploadId)) {
+            return;
+        }
+        String previous = knownServerModelIdsByUploadId.putIfAbsent(uploadId, modelId);
+        if (previous != null && !previous.equals(modelId)) {
+            knownServerModelIdsByUploadId.remove(uploadId, previous);
+            ambiguousServerUploadIds.add(uploadId);
+        }
     }
 
     public static void removeLocalModels(Collection<String> modelIds) {
@@ -788,6 +944,10 @@ public class ClientModelManager {
         });
     }
 
+    public static boolean hasServerCatalog() {
+        return serverCatalogReceived.get();
+    }
+
     public static Component uploadLocalModelForSelection(String modelId) {
         if (!isLocalOnlyModel(modelId) || isBuiltinModelId(modelId)) {
             return null;
@@ -798,7 +958,7 @@ public class ClientModelManager {
         if (!isAllowUpload()) {
             return Component.translatable("gui.better_player_model.import.error.disabled_by_server");
         }
-        if (knownServerModelIds.contains(modelId)) {
+        if (findKnownServerModelId(modelId) != null) {
             localOnlyModelIds.remove(modelId);
             return null;
         }
@@ -825,6 +985,8 @@ public class ClientModelManager {
         }
         String resolvedModelId = serverModelId == null || serverModelId.isBlank() ? localModelId : serverModelId;
         knownServerModelIds.add(resolvedModelId);
+        knownServerModelIdsByCanonicalId.putIfAbsent(normalizeLocalModelId(resolvedModelId), resolvedModelId);
+        registerServerUploadId(resolvedModelId);
         localOnlyModelIds.remove(localModelId);
         localModelSources.remove(localModelId);
         if (!localModelId.equals(resolvedModelId)) {
@@ -833,17 +995,20 @@ public class ClientModelManager {
     }
 
     public static void reloadLocalModels(@Nullable Consumer<Component> callback) {
+        int currentSession = syncSessionId.get();
         modelPhraseExecutor.submit(() -> {
             Component error = null;
             try {
-                loadDirectoryModels(ServerModelManager.BUILT);
-                loadDirectoryModels(ServerModelManager.CUSTOM);
-                loadDirectoryModels(ServerModelManager.AUTH);
+                if (isCurrentSyncSession(currentSession)) {
+                    loadDirectoryModels(ServerModelManager.BUILT, currentSession);
+                    loadDirectoryModels(ServerModelManager.CUSTOM, currentSession);
+                    loadDirectoryModels(ServerModelManager.AUTH, currentSession);
+                }
             } catch (Exception e) {
                 YesSteveModel.LOGGER.error("[BPM] Failed to reload local model folders", e);
                 error = Component.translatable("gui.better_player_model.import.error.local_reload_failed", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
             }
-            if (callback != null) {
+            if (callback != null && isCurrentSyncSession(currentSession)) {
                 Component result = error;
                 ((Executor) Minecraft.getInstance()).execute(() -> callback.accept(result));
             }
@@ -925,7 +1090,7 @@ public class ClientModelManager {
             try {
                 consumer.accept(it.next());
             } catch (Throwable th) {
-                th.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", th);
             }
         }
     }
@@ -954,7 +1119,7 @@ public class ClientModelManager {
                 NetworkHandler.sendToServer(new C2SModelSyncPayload(byteBuffer));
                 return;
             } catch (Exception e) {
-                e.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
                 return;
             }
         }
@@ -965,7 +1130,7 @@ public class ClientModelManager {
         try {
             connection.send(NetworkHandler.toServerboundPacket(new C2SModelSyncPayload(byteBuffer)));
         } catch (Exception e2) {
-            e2.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e2);
         }
     }
 
@@ -1026,6 +1191,9 @@ public class ClientModelManager {
             }
         }
         modelPackMap = newPackMap;
+        // Pack metadata is rendered independently from model data.  Do not report this as
+        // a model update: resolving one preview would otherwise rebuild the entire grid.
+        forEachGuiWidget(guiWidget -> guiWidget.onModelPacksUpdated(modelPackMap));
     }
 
     private static void onModelContextsUpdated(String[] removedModelIds, String[] previousModelIds, String[] updatedModelIds, boolean[] isModelReady) {
@@ -1133,7 +1301,7 @@ public class ClientModelManager {
         }
     }
 
-    private static boolean loadDirectoryModels(Path baseDir) throws IOException {
+    private static boolean loadDirectoryModels(Path baseDir, int expectedSession) throws IOException {
         if (baseDir == null || !Files.isDirectory(baseDir)) {
             return false;
         }
@@ -1141,13 +1309,16 @@ public class ClientModelManager {
         Files.walkFileTree(baseDir, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                if (!isCurrentSyncSession(expectedSession)) {
+                    return FileVisitResult.TERMINATE;
+                }
                 if (dir.equals(baseDir)) {
                     return FileVisitResult.CONTINUE;
                 }
                 try {
                     if (YSMFolderDeserializer.isModelFolder(dir)) {
                         String modelId = normalizeLocalModelId(baseDir.relativize(dir).toString());
-                        if (registerLocalModelLazy(modelId, dir.toFile(), true)) {
+                        if (registerLocalModelLazy(modelId, dir.toFile(), true, expectedSession)) {
                             localModelSources.put(modelId, new LocalModelSource(dir.toAbsolutePath().normalize(), FileTypeUtil.getFinalPathSegment(modelId) + ".zip", true));
                             loadedAny[0] = true;
                         }
@@ -1161,6 +1332,9 @@ public class ClientModelManager {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                if (!isCurrentSyncSession(expectedSession)) {
+                    return FileVisitResult.TERMINATE;
+                }
                 String fileName = file.getFileName() == null ? "" : file.getFileName().toString();
                 String lower = fileName.toLowerCase(Locale.ROOT);
                 if (!lower.endsWith(".ysm") && !lower.endsWith(".zip")) {
@@ -1168,7 +1342,7 @@ public class ClientModelManager {
                 }
                 try {
                     String modelId = stripImportExtension(normalizeLocalModelId(baseDir.relativize(file).toString()));
-                    if (registerLocalModelLazy(modelId, file.toFile(), false)) {
+                    if (registerLocalModelLazy(modelId, file.toFile(), false, expectedSession)) {
                          localModelSources.put(modelId, new LocalModelSource(file.toAbsolutePath().normalize(), fileName, false));
                          loadedAny[0] = true;
                     }
@@ -1181,7 +1355,10 @@ public class ClientModelManager {
         return loadedAny[0];
     }
 
-    private static boolean registerLocalModelLazy(String modelId, File file, boolean isDirectory) {
+    private static boolean registerLocalModelLazy(String modelId, File file, boolean isDirectory, int expectedSession) {
+        if (!isCurrentSyncSession(expectedSession)) {
+            return false;
+        }
         if (modelId == null || modelId.isBlank()) {
             return false;
         }
@@ -1190,15 +1367,20 @@ public class ClientModelManager {
             // model; the server then shadowed the bundled default with it.
             return false;
         }
-        if (knownServerModelIds.contains(modelId)) {
+        if (findKnownServerModelId(modelId) != null) {
             localOnlyModelIds.remove(modelId);
             localModelSources.remove(modelId);
             return false;
         }
-        localOnlyModelIds.add(modelId);
+        // The same model can be present in more than one local root (or both as a folder
+        // and an archive).  One model ID must produce exactly one queue entry.
+        if (!localOnlyModelIds.add(modelId)) {
+            YesSteveModel.LOGGER.info("[BPM] Ignoring duplicate local model source: {}", modelId);
+            return false;
+        }
         touchModel(modelId);
         runPendingModelCallback();
-        LazyModelAssembly lazyAssembly = new LazyModelAssembly(modelId, file, isDirectory);
+        LazyModelAssembly lazyAssembly = new LazyModelAssembly(modelId, file, isDirectory, expectedSession);
         pendingModelQueue.add(Pair.of(lazyAssembly, modelId));
         return true;
     }
@@ -1213,7 +1395,7 @@ public class ClientModelManager {
         if (modelId == null || modelId.isBlank()) {
             return false;
         }
-        if (knownServerModelIds.contains(modelId)) {
+        if (findKnownServerModelId(modelId) != null) {
             localOnlyModelIds.remove(modelId);
             localModelSources.remove(modelId);
             return false;
@@ -1447,7 +1629,15 @@ public class ClientModelManager {
         if (assembly == modelAssemblyMap.get("default") || assembly == builtinDefaultModel) {
             return;
         }
-        if (assembly instanceof LazyModelAssembly lazy && !lazy.isResolved()) {
+        if (assembly instanceof LazyModelAssembly lazy) {
+            // Never call getters on a lazy wrapper while releasing it: its getters
+            // resolve on demand and used to restart a discarded parse during world
+            // disconnect.  Only an already-built delegate owns releasable resources.
+            ModelAssembly resolvedAssembly = lazy.getResolvedAssembly();
+            if (resolvedAssembly == null) {
+                return;
+            }
+            releaseModelAssembly(resolvedAssembly);
             return;
         }
         if (!RenderSystem.isOnRenderThread()) {
@@ -1620,7 +1810,7 @@ public class ClientModelManager {
         }
 
         public void setState(SyncState syncState) {
-            System.out.println("Sync state: " + syncState);
+            YesSteveModel.LOGGER.debug("[BPM] Sync state: {}", syncState);
             this.currentState = syncState;
             this.totalModels = -1;
             this.syncedModels = -1;

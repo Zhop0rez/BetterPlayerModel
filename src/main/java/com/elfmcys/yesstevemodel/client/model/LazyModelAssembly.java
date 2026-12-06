@@ -21,6 +21,28 @@ import java.util.List;
 import java.util.Map;
 
 public class LazyModelAssembly extends ModelAssembly {
+    /**
+     * Отдельный пул для ленивой сборки (раньше - общий ForkJoinPool, который делят GUI/рендер/другие моды).
+     * Не больше 2 потоков и не больше 1 потока на ГБ -Xmx: каждая сборка держит в памяти распакованную модель.
+     */
+    private static final java.util.concurrent.ExecutorService LAZY_EXECUTOR;
+
+    static {
+        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+        long gib = Math.max(1L, Runtime.getRuntime().maxMemory() / (1024L * 1024L * 1024L));
+        int threads = (int) Math.max(1L, Math.min(2L, Math.min(cpus, gib)));
+        java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.ThreadPoolExecutor executor = new java.util.concurrent.ThreadPoolExecutor(threads, threads, 30L,
+                java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>(), runnable -> {
+            Thread thread = new Thread(runnable, "BPM Lazy Model Loader #" + counter.incrementAndGet());
+            thread.setDaemon(true);
+            thread.setPriority(Thread.NORM_PRIORITY - 1);
+            return thread;
+        });
+        executor.allowCoreThreadTimeOut(true);
+        LAZY_EXECUTOR = executor;
+    }
+
     private final String modelId;
     private final File cachedFile;
     private final byte[] clientKey;
@@ -28,6 +50,8 @@ public class LazyModelAssembly extends ModelAssembly {
     private final LazyModelDisplayAssets lazyTextureRegistry;
     private final boolean isLocal;
     private final boolean isLocalDirectory;
+    /** Connection generation captured when this lazy parse was queued. */
+    private final int syncSessionId;
 
     private ModelAssembly resolved;
     private boolean isResolving = false;
@@ -35,6 +59,10 @@ public class LazyModelAssembly extends ModelAssembly {
     private boolean failed = false;
 
     public LazyModelAssembly(String modelId, File cachedFile, byte[] clientKey, boolean isAuth) {
+        this(modelId, cachedFile, clientKey, isAuth, ClientModelManager.getCurrentSyncSessionId());
+    }
+
+    public LazyModelAssembly(String modelId, File cachedFile, byte[] clientKey, boolean isAuth, int syncSessionId) {
         super(null, null, null, null, null, null, null);
         this.modelId = modelId;
         this.cachedFile = cachedFile;
@@ -42,10 +70,15 @@ public class LazyModelAssembly extends ModelAssembly {
         this.isAuth = isAuth;
         this.isLocal = false;
         this.isLocalDirectory = false;
+        this.syncSessionId = syncSessionId;
         this.lazyTextureRegistry = new LazyModelDisplayAssets(this, isAuth);
     }
 
     public LazyModelAssembly(String modelId, File cachedFile, boolean isLocalDirectory) {
+        this(modelId, cachedFile, isLocalDirectory, ClientModelManager.getCurrentSyncSessionId());
+    }
+
+    public LazyModelAssembly(String modelId, File cachedFile, boolean isLocalDirectory, int syncSessionId) {
         super(null, null, null, null, null, null, null);
         this.modelId = modelId;
         this.cachedFile = cachedFile;
@@ -53,6 +86,7 @@ public class LazyModelAssembly extends ModelAssembly {
         this.isAuth = false;
         this.isLocal = true;
         this.isLocalDirectory = isLocalDirectory;
+        this.syncSessionId = syncSessionId;
         this.lazyTextureRegistry = new LazyModelDisplayAssets(this, false);
     }
 
@@ -60,7 +94,15 @@ public class LazyModelAssembly extends ModelAssembly {
         return resolved != null;
     }
 
+    /** Returns the finished assembly without triggering a parse or fallback. */
+    public synchronized ModelAssembly getResolvedAssembly() {
+        return resolved;
+    }
+
     public synchronized ModelAssembly resolve() {
+        if (!ClientModelManager.isCurrentSyncSession(syncSessionId)) {
+            return getFallback();
+        }
         if (resolved != null) {
             return resolved;
         }
@@ -77,6 +119,9 @@ public class LazyModelAssembly extends ModelAssembly {
         
         java.util.concurrent.CompletableFuture.runAsync(() -> {
             try {
+                if (!ClientModelManager.isCurrentSyncSession(syncSessionId)) {
+                    return;
+                }
                 YesSteveModel.LOGGER.info("[BPM] Lazily loading model async: " + modelId);
                 long start = System.currentTimeMillis();
                 
@@ -92,7 +137,7 @@ public class LazyModelAssembly extends ModelAssembly {
                     }
                 } else {
                     byte[] fileBytes = java.nio.file.Files.readAllBytes(cachedFile.toPath());
-                    byte[] decompressed = rip.ysm.security.YsmCrypt.read(fileBytes, clientKey);
+                    byte[] decompressed = rip.ysm.security.YsmCrypt.readInPlace(fileBytes, clientKey);
                     try (com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer deserializer = new com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer(decompressed, 32)) {
                         rawModel = deserializer.deserializeKeepOpen();
                         
@@ -100,6 +145,18 @@ public class LazyModelAssembly extends ModelAssembly {
                     }
                 }
                 
+                // The server may claim the same ID while this local task is already
+                // parsing.  Do not let that stale result race the authoritative server
+                // model back into the selector after its queue entry was removed.
+                if (!ClientModelManager.isCurrentSyncSession(syncSessionId)) {
+                    YesSteveModel.LOGGER.info("[BPM] Discarded lazy model from an old connection: " + modelId);
+                    return;
+                }
+                if (isLocal && !ClientModelManager.isLocalOnlyModel(modelId)) {
+                    YesSteveModel.LOGGER.info("[BPM] Discarded superseded local lazy model: " + modelId);
+                    return;
+                }
+
                 ClientModelInfo parsedBundle = com.elfmcys.yesstevemodel.resource.YSMClientMapper.buildParsedBundle(rawModel, modelId);
                 
                 boolean success = ClientModelManager.processModelData(parsedBundle, modelId, false, isAuth);
@@ -109,14 +166,14 @@ public class LazyModelAssembly extends ModelAssembly {
                 } else {
                     YesSteveModel.LOGGER.error("[BPM] Failed to build model async: " + modelId);
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 YesSteveModel.LOGGER.error("[BPM] Failed to lazily resolve model async: " + modelId, e);
                 synchronized (this) {
                     failed = true;
                     isResolving = false;
                 }
             }
-        });
+        }, LAZY_EXECUTOR);
         
         return fallback;
     }
@@ -139,7 +196,11 @@ public class LazyModelAssembly extends ModelAssembly {
                     new com.elfmcys.yesstevemodel.resource.models.ModelProperties(1.0f, 1.0f, "", "idle", new com.elfmcys.yesstevemodel.util.data.OrderedStringMap<>(new String[0], new String[0]), new com.elfmcys.yesstevemodel.client.gui.custom.ExtraAnimationButtons[0], new com.elfmcys.yesstevemodel.util.data.StringMapPair[0], true, false, false),
                     new com.elfmcys.yesstevemodel.resource.models.MainModelInfo(0, 0, 0),
                     65535,
-                    "",
+                    // ServerModelInfo derives a compact render key from the first
+                    // eight hex characters.  A lazy fallback is rendered briefly
+                    // during a connection transition, so it needs a real sentinel
+                    // hash instead of the old empty string.
+                    "00000000000000000000000000000000",
                     "",
                     0L,
                     ""

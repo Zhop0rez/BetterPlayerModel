@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.util;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import java.util.concurrent.*;
 
 public final class YSMThreadPool {
@@ -30,7 +31,7 @@ public final class YSMThreadPool {
             try {
                 runnable.run();
             } catch (Throwable t) {
-                t.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", t);
                 throw t;
             }
         });
@@ -41,7 +42,7 @@ public final class YSMThreadPool {
             try {
                 return callable.call();
             } catch (Throwable t) {
-                t.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", t);
                 throw t;
             }
         });
@@ -52,7 +53,7 @@ public final class YSMThreadPool {
             try {
                 runnable.run();
             } catch (Throwable t) {
-                t.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", t);
                 throw t;
             }
         });

@@ -17,13 +17,17 @@ public class LinearKeyFrame extends BoneKeyFrame {
     }
 
     @Override
-    public Vector3f evaluate(ExpressionEvaluator<?> evaluator, float percentCompleted) {
+    public Vector3f evaluate(ExpressionEvaluator<?> evaluator, float percentCompleted, Vector3f target) {
         if (isBegin(percentCompleted)) {
-            return this.beginPoint.eval(evaluator);
+            return this.beginPoint.eval(evaluator, target);
         }
         if (isEnd(percentCompleted)) {
-            return this.postPoint.eval(evaluator);
+            return this.postPoint.eval(evaluator, target);
         }
-        return MathUtil.lerpValues(percentCompleted, this.beginPoint.eval(evaluator), this.endPoint.eval(evaluator));
+        // Порядок вычисления как раньше (begin, затем end): Molang-выражения могут иметь побочные эффекты.
+        this.beginPoint.eval(evaluator, target);
+        Vector3f end = this.endPoint.eval(evaluator, EvaluationScratch.SECOND.get());
+        MathUtil.lerpValues(percentCompleted, target, end, target);
+        return target;
     }
 }

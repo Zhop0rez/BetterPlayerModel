@@ -8,6 +8,7 @@ import rip.ysm.api.network.PacketContext;
 public class C2SSetStarModelPacket {
 
     private static final int MAX_MODEL_ID_LENGTH = 256;
+    private static final int MAX_STAR_MODELS = 512;
 
     private final String modelId;
 
@@ -39,7 +40,7 @@ public class C2SSetStarModelPacket {
         if (ctx.isServerSide()) {
             ctx.enqueueWork(() -> {
                 ServerPlayer sender = ctx.getSender();
-                if (sender == null) {
+                if (sender == null || !com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.tryAcquire(sender, com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.Kind.STAR_MODEL)) {
                     return;
                 }
                 handleCapability(message, sender);
@@ -50,6 +51,11 @@ public class C2SSetStarModelPacket {
     private static void handleCapability(C2SSetStarModelPacket message, ServerPlayer sender) {
         StarModelsCapability.get(sender).ifPresent(cap -> {
             if (message.isAdd) {
+                // Только существующие модели и не больше MAX_STAR_MODELS: иначе NBT игрока растёт без ограничений.
+                if (cap.getStarModels().size() >= MAX_STAR_MODELS
+                        || !com.elfmcys.yesstevemodel.model.ServerModelManager.getServerModelInfo().containsKey(message.modelId)) {
+                    return;
+                }
                 cap.addModel(message.modelId);
             } else {
                 cap.removeModel(message.modelId);

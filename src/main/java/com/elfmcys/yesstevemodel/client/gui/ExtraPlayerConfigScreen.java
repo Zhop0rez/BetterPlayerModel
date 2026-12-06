@@ -80,22 +80,24 @@ public class ExtraPlayerConfigScreen extends OptionScreen {
         return new Option<>("renderer", ExtraPlayerConfigScreen::getRendererOption, ExtraPlayerConfigScreen::setRendererOption);
     }
 
+    // GPU-путь на 26.3 отключён: выбор только между CPU-рендерерами.
+    // 0 = Compatibility (чистая Java), 1 = SIMD (нативный CPU-путь).
     private static int getRendererOption() {
-        return !GeneralConfig.USE_COMPATIBILITY_RENDERER.get() && GeneralConfig.USE_GPU_RENDERER.get() ? 1 : 0;
+        return !GeneralConfig.USE_COMPATIBILITY_RENDERER.get() ? 1 : 0;
     }
 
     private static void setRendererOption(Integer value) {
-        boolean useGpuRenderer = value != null && value == 1;
-        GeneralConfig.USE_COMPATIBILITY_RENDERER.set(!useGpuRenderer);
+        boolean useSimdRenderer = value != null && value == 1;
+        GeneralConfig.USE_COMPATIBILITY_RENDERER.set(!useSimdRenderer);
         GeneralConfig.USE_COMPATIBILITY_RENDERER.save();
-        GeneralConfig.USE_GPU_RENDERER.set(useGpuRenderer);
+        GeneralConfig.USE_GPU_RENDERER.set(false);
         GeneralConfig.USE_GPU_RENDERER.save();
     }
 
     private static List<String> rendererLabels() {
         return List.of(
                 Component.translatable("gui.better_player_model.config.renderer.compatibility").getString(),
-                Component.translatable("gui.better_player_model.config.renderer.gpu").getString()
+                Component.translatable("gui.better_player_model.config.renderer.simd").getString()
         );
     }
 }

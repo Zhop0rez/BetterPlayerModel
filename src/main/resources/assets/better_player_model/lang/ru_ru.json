@@ -68,6 +68,8 @@
   "gui.better_player_model.config.renderer.desc": "",
   "gui.better_player_model.config.renderer.compatibility": "\u0421\u043e\u0432\u043c\u0435\u0441\u0442\u0438\u043c\u043e\u0441\u0442\u044c",
   "gui.better_player_model.config.renderer.compatibility.desc": "",
+  "gui.better_player_model.config.renderer.simd": "SIMD (\u0426\u041f)",
+  "gui.better_player_model.config.renderer.simd.desc": "\u041d\u0430\u0442\u0438\u0432\u043d\u044b\u0439 SIMD-\u0440\u0435\u043d\u0434\u0435\u0440 \u043d\u0430 \u0426\u041f.",
   "gui.better_player_model.config.renderer.gpu": "GPU (\u042d\u043a\u0441\u043f\u0435\u0440\u0438\u043c.)",
   "gui.better_player_model.config.renderer.gpu.desc": "",
   "gui.better_player_model.config.disable_model_glow_in_shaderpack": "\u041e\u0442\u043a\u043b. \u0441\u0432\u0435\u0447\u0435\u043d\u0438\u0435 \u0432 \u0448\u0435\u0439\u0434\u0435\u0440\u0430\u0445",

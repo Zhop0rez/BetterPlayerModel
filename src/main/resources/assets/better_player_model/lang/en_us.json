@@ -517,6 +517,8 @@
   "gui.better_player_model.config.unused_model_ttl_seconds.desc": "",
   "gui.better_player_model.config.renderer.compatibility": "Compatibility",
   "gui.better_player_model.config.renderer.compatibility.desc": "",
+  "gui.better_player_model.config.renderer.simd": "SIMD (CPU)",
+  "gui.better_player_model.config.renderer.simd.desc": "Native SIMD CPU renderer.",
   "gui.better_player_model.pause.render_config": "Render",
   "gui.better_player_model.config.loading_state_position.value.top_left": "Top Left",
   "gui.better_player_model.config.release_texture_bytes_after_upload": "Release RAM after upload",

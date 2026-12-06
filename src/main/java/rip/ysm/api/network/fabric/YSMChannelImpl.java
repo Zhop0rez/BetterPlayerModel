@@ -147,7 +147,7 @@ public final class YSMChannelImpl {
     }
 
     private static boolean canSend(ServerPlayer player) {
-        boolean can = player != null && YSMPayload.TYPE != null && ServerPlayNetworking.canSend(player, YSMPayload.TYPE); if(!can) YesSteveModel.LOGGER.info("canSend is false! player=" + player + ", type=" + YSMPayload.TYPE); return can;
+        boolean can = player != null && YSMPayload.TYPE != null && ServerPlayNetworking.canSend(player, YSMPayload.TYPE); if(!can) YesSteveModel.LOGGER.debug("canSend is false! player={}, type={}", player, YSMPayload.TYPE); return can;
     }
 
     private static void registerPayloadTypes() {

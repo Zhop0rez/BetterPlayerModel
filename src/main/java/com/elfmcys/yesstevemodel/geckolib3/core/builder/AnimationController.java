@@ -20,7 +20,18 @@ public class AnimationController {
 
     public AnimationController(String initialState, AnimationState[] animationStates) {
         this.stateId = StringPool.computeIfAbsent(initialState);
-        this.states = Int2ReferenceMaps.unmodifiable(new Int2ReferenceOpenHashMap<>(Arrays.stream(animationStates).collect(Collectors.toMap(AnimationState::getHashId, state -> state))));
+        // Раньше Collectors.toMap бросал IllegalStateException на повторяющемся имени
+        // состояния, и модель не загружалась целиком. Теперь берётся первое состояние.
+        Int2ReferenceOpenHashMap<AnimationState> map = new Int2ReferenceOpenHashMap<>(animationStates.length);
+        for (AnimationState state : animationStates) {
+            if (state == null) {
+                continue;
+            }
+            if (map.putIfAbsent(state.getHashId(), state) != null) {
+                com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.warn("[BPM] Duplicate animation controller state '{}' ignored (first definition wins)", StringPool.getString(state.getHashId()));
+            }
+        }
+        this.states = Int2ReferenceMaps.unmodifiable(map);
     }
 
     public int getStateId() {
