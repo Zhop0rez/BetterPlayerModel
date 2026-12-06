@@ -32,6 +32,7 @@ public class YesSteveModel {
             .disableHtmlEscaping()
             .setPrettyPrinting()
             .registerTypeHierarchyAdapter(com.elfmcys.yesstevemodel.util.data.OrderedStringMap.class, new com.elfmcys.yesstevemodel.util.data.OrderedStringMapAdapter())
+            .registerTypeAdapter(com.elfmcys.yesstevemodel.client.gui.custom.AbstractConfig.class, new com.elfmcys.yesstevemodel.util.data.AbstractConfigAdapter())
             .create();
 
     private YesSteveModel() {

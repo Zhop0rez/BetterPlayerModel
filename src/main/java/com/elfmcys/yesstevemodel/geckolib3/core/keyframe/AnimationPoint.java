@@ -9,11 +9,11 @@ public abstract class AnimationPoint {
     /**
      * еЅ“е‰Ќе…ій”®её§ж’­ж”ѕиї›еє¦
      */
-    public final float currentTick;
+    public float currentTick;
     /**
      * еЅ“е‰Ќе…ій”®её§жЂ»й•їеє¦
      */
-    public final float totalTick;
+    public float totalTick;
     /**
      * дёЋеЉЁз”»жЋ§е€¶е™Ёз›ёе…ізљ„ molang дёЉдё‹ж–‡
      */

@@ -379,29 +379,56 @@ public final class ExpressionEvaluatorImpl<TEntity> implements ExpressionEvaluat
                     break;
                 }
                 if (op == StatementExpression.Op.BREAK) {
-                    this.cnt--;
                     return true;
                 }
             }
-            this.cnt--;
             return false;
         } finally {
-            this.cnt--;
+            this.cnt--; // single decrement for the cnt++ above (was decremented twice)
         }
     }
 
+    /**
+     * Общий бюджет итераций для вложенных loop/for_each, считая от самого внешнего цикла.
+     * Один loop ограничен 1024 раундами, но вложенность давала 1024^N итераций: выражение,
+     * пришедшее от другого игрока (S2CExecuteMolangPacket), могло подвесить клиентов вокруг.
+     */
+    private static final int MAX_NESTED_LOOP_ITERATIONS = 65536;
+    private int loopDepth;
+    private int loopBudget;
+
+    private void enterLoop() {
+        if (this.loopDepth++ == 0) {
+            this.loopBudget = MAX_NESTED_LOOP_ITERATIONS;
+        }
+    }
+
+    private void exitLoop() {
+        this.loopDepth--;
+    }
+
     public void loopFunciton(@NotNull ExecutionScopeExpression executionScope, int n) {
-        for (int i = 0; i < n && !buildExecutionScope(executionScope); i++) {
+        enterLoop();
+        try {
+            for (int i = 0; i < n && this.loopBudget-- > 0 && !buildExecutionScope(executionScope); i++) {
+            }
+        } finally {
+            exitLoop();
         }
     }
 
     public void forEachFunction(@NotNull ExecutionScopeExpression executionScope, AssignableVariable variableAccess, Iterable<?> iterable) {
-        Iterator<?> it = iterable.iterator();
-        while (it.hasNext()) {
-            variableAccess.assign(this, it.next());
-            if (buildExecutionScope(executionScope)) {
-                return;
+        enterLoop();
+        try {
+            Iterator<?> it = iterable.iterator();
+            while (it.hasNext() && this.loopBudget-- > 0) {
+                variableAccess.assign(this, it.next());
+                if (buildExecutionScope(executionScope)) {
+                    return;
+                }
             }
+        } finally {
+            exitLoop();
         }
     }
 

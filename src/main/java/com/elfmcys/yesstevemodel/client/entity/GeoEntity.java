@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.client.entity;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
 import com.elfmcys.yesstevemodel.audio.*;
 import com.elfmcys.yesstevemodel.geckolib3.geo.render.built.GeoModel;
@@ -116,12 +117,40 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
     protected void refreshModel() {
         ModelWrapper oldShape = this.renderShape;
         ClientModelManager.getModelContext(this.modelId).ifPresentOrElse(assembly -> {
-            if (this.renderShape == null || this.renderShape.isDefault || assembly != this.renderShape.context || (this.renderShape.isLazyFallback && assembly instanceof com.elfmcys.yesstevemodel.client.model.LazyModelAssembly lazy && lazy.isResolved())) {
+            boolean shouldRebuild = this.renderShape == null || this.renderShape.isDefault || assembly != this.renderShape.context;
+            if (!shouldRebuild && assembly instanceof com.elfmcys.yesstevemodel.client.model.LazyModelAssembly lazy) {
+                ModelAssembly currentResolved = lazy.isResolved() ? lazy.resolve() : assembly;
+                if (currentResolved != this.renderShape.resolvedContext) {
+                    shouldRebuild = true;
+                }
+            }
+            if (!shouldRebuild && assembly != null && com.elfmcys.yesstevemodel.NativeLibLoader.isLoaded()) {
+                if (assembly.getAnimationBundle() != null && assembly.getAnimationBundle().getMainModel() != null) {
+                    if (assembly.getAnimationBundle().getMainModel().nativeModelHandle == 0) {
+                        shouldRebuild = true;
+                    }
+                }
+            }
+            if (shouldRebuild) {
                 this.renderShape = buildRenderShape(assembly, false);
             }
         }, () -> {
             ModelAssembly modelAssembly = ClientModelManager.getLocalModelContext();
-            if (this.renderShape == null || !this.renderShape.isDefault || modelAssembly != this.renderShape.context || (this.renderShape.isLazyFallback && modelAssembly instanceof com.elfmcys.yesstevemodel.client.model.LazyModelAssembly lazy && lazy.isResolved())) {
+            boolean shouldRebuild = this.renderShape == null || !this.renderShape.isDefault || modelAssembly != this.renderShape.context;
+            if (!shouldRebuild && modelAssembly instanceof com.elfmcys.yesstevemodel.client.model.LazyModelAssembly lazy) {
+                ModelAssembly currentResolved = lazy.isResolved() ? lazy.resolve() : modelAssembly;
+                if (currentResolved != this.renderShape.resolvedContext) {
+                    shouldRebuild = true;
+                }
+            }
+            if (!shouldRebuild && modelAssembly != null && com.elfmcys.yesstevemodel.NativeLibLoader.isLoaded()) {
+                if (modelAssembly.getAnimationBundle() != null && modelAssembly.getAnimationBundle().getMainModel() != null) {
+                    if (modelAssembly.getAnimationBundle().getMainModel().nativeModelHandle == 0) {
+                        shouldRebuild = true;
+                    }
+                }
+            }
+            if (shouldRebuild) {
                 this.renderShape = buildRenderShape(modelAssembly, true);
             }
         });
@@ -248,7 +277,7 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
                 UnsafeUtil.getUnsafe().loadFence();
             } catch (InterruptedException e) {
             } catch (Throwable th) {
-                th.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", th);
             }
             this.modelFuture = null;
             return event;
@@ -263,6 +292,8 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
     public static class ModelWrapper {
 
         public final ModelAssembly context;
+        
+        public final ModelAssembly resolvedContext;
 
         public final boolean isDefault;
         
@@ -273,6 +304,7 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
 
         public ModelWrapper(ModelAssembly modelAssembly, boolean isDefault) {
             this.context = modelAssembly;
+            this.resolvedContext = modelAssembly instanceof com.elfmcys.yesstevemodel.client.model.LazyModelAssembly lazy && lazy.isResolved() ? lazy.resolve() : modelAssembly;
             this.isDefault = isDefault;
             this.isLazyFallback = modelAssembly instanceof com.elfmcys.yesstevemodel.client.model.LazyModelAssembly lazy && !lazy.isResolved();
         }

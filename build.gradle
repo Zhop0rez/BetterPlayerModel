@@ -103,7 +103,6 @@ tasks.withType(Jar).configureEach {
     exclude("com/mojang/**")
     exclude("dev/architectury/**")
     exclude("net/irisshaders/**")
-    exclude("natives/**")
 }
 
 loom {

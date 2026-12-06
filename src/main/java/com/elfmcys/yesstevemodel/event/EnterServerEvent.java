@@ -23,7 +23,7 @@ public final class EnterServerEvent {
             if (!YesSteveModel.isAvailable()) {
                 return;
             }
-            NetworkHandler.sendToClientPlayer(new S2CVersionCheckPacket(), player);
+            NetworkHandler.sendToClientPlayer(new S2CVersionCheckPacket(player), player);
             CapabilityEvent.getModelInfoCap(player).ifPresent(modelInfoCap -> {
                 if (!NetworkHandler.isPlayerConnected(player) && !modelInfoCap.isMandatory()) {
                     modelInfoCap.markDirty();

@@ -73,7 +73,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
     public int guiTop;
 
     private int maxPage;
-    private volatile boolean needsInit = false;
+    private boolean needsInit = false;
     private volatile long lazyPreviewRefreshAt = -1L;
 
     private EditBox searchBox;

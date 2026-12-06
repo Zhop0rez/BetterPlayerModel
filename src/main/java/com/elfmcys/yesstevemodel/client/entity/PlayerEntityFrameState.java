@@ -46,17 +46,10 @@ public class PlayerEntityFrameState extends LivingEntityFrameState<Player> {
     @Override
     public void reset() {
         super.reset();
-        this.effectAmplifiers.clear();
-        this.isFlying = false;
-        this.experienceLevel = 0;
-        this.health = 0;
-        this.maxHealth = 0;
-        this.foodLevel = 0;
-        this.strafeInput = 0.0f;
-        this.verticalInput = 0.0f;
-        this.forwardInput = 0.0f;
-        this.lastMovementInputSyncTick = 0;
-        this.isShieldBlocking = false;
+        // Поля ниже приходят с сервера (S2CSyncPlayerStatePacket) и описывают игрока, а не анимацию.
+        // reset() вызывается при каждой (асинхронной) инициализации модели, уже после полной
+        // синхронизации, а сервер дальше шлёт только изменения: раньше у других игроков полёт,
+        // здоровье, еда, опыт и эффекты оставались 0 до следующего изменения значения.
     }
 
     public void applySyncMessage(S2CSyncPlayerStatePacket message) {

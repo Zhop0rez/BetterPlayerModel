@@ -14,6 +14,8 @@
     "client.ElytraLayerMixin"
   ],
   "mixins": [
-    "LivingEntityEffectMixin"
+    "LivingEntityEffectMixin",
+    "ShieldBlockMixin",
+    "ShieldBlockTickMixin"
   ]
 }

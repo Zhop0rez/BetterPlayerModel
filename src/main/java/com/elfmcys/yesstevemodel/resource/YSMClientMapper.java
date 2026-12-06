@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.resource;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.NativeLibLoader;
 import com.elfmcys.yesstevemodel.audio.AudioCodec;
 import com.elfmcys.yesstevemodel.audio.AudioTrackData;
@@ -59,6 +60,48 @@ import java.util.*;
 import java.util.stream.IntStream;
 
 public class YSMClientMapper {
+
+    /**
+     * Альфа-канал текстуры, прочитанный один раз построчно (getRGB по одному пикселю очень медленный:
+     * он идёт через ColorModel на каждый вызов). Кэш слабый: живёт, пока жив BufferedImage.
+     */
+    static final class AlphaIndex {
+        private static final java.util.Map<BufferedImage, AlphaIndex> CACHE =
+                java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+        final byte[] alpha;
+        final boolean allOpaque;
+
+        private AlphaIndex(BufferedImage img) {
+            int w = img.getWidth();
+            int h = img.getHeight();
+            byte[] data = new byte[w * h];
+            int[] row = new int[w];
+            boolean opaque = true;
+            for (int y = 0; y < h; y++) {
+                img.getRGB(0, y, w, 1, row, 0, w);
+                int base = y * w;
+                for (int x = 0; x < w; x++) {
+                    int a = row[x] >>> 24;
+                    data[base + x] = (byte) a;
+                    if (a != 255) {
+                        opaque = false;
+                    }
+                }
+            }
+            this.allOpaque = opaque;
+            this.alpha = opaque ? null : data;
+        }
+
+        static AlphaIndex of(BufferedImage img) {
+            AlphaIndex index = CACHE.get(img);
+            if (index == null) {
+                index = new AlphaIndex(img);
+                CACHE.put(img, index);
+            }
+            return index;
+        }
+    }
 
     public static class TranslucencyScanner {
         private final BufferedImage[] images;
@@ -128,9 +171,17 @@ public class YSMClientMapper {
                 boolean imageHasTransparentPixel = false;
                 boolean imageHasColoredTranslucentPixel = false;
 
+                AlphaIndex index = AlphaIndex.of(img);
+                if (index.allOpaque) {
+                    // Полностью непрозрачная текстура: любой регион видим и не прозрачен.
+                    faceHasVisiblePixel = true;
+                    continue;
+                }
+                final byte[] alphas = index.alpha;
+
                 for (int x = startX; x <= endX; x++) {
                     for (int y = startY; y <= endY; y++) {
-                        int alpha = (img.getRGB(x, y) >>> 24) & 0xFF;
+                        int alpha = alphas[y * imgW + x] & 0xFF;
 
                         if (alpha > 0) {
                             imageHasVisiblePixel = true;
@@ -212,7 +263,7 @@ public class YSMClientMapper {
                 }
             }
         } catch (Exception e) {
-            e.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
         }
         return null;
     }
@@ -224,7 +275,7 @@ public class YSMClientMapper {
                 ImageIO.write(img, "png", baos);
                 return baos.toByteArray();
             } catch (Exception e) {
-                e.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
             }
         }
         return fallbackData;
@@ -423,6 +474,11 @@ public class YSMClientMapper {
         }
 
         // е›ћеЎ«з€¶зє§зґўеј•
+        // A bone whose parent chain loops back to itself ("parent" is free text in the model file: self-parent,
+        // A->B->A, ...) sent calculateBoneMatrix (native and Java) and buildPath into endless recursion/loops:
+        // StackOverflowError for every client that renders the model. Break each cycle at the bone that closes it.
+        breakBoneParentCycles(parentMap);
+
         for (GeoModel.BakedBone b : bakedBones) {
             String parentName = parentMap.get(b.name);
             if (parentName != null && !parentName.isEmpty()) {
@@ -673,7 +729,7 @@ public class YSMClientMapper {
             byte[] data = entry.getValue().data;
             String molangScript = new String(data, StandardCharsets.UTF_8);
             try {
-                functions.put(name, GeckoLibCache.getMolangParser().parseExpression(molangScript, true));
+                functions.put(name, GeckoLibCache.parseExpression(molangScript, true));
             } catch (Exception e) {
             }
         }
@@ -865,9 +921,25 @@ public class YSMClientMapper {
 
     public static IValue parse(String str) {
         try {
-            return GeckoLibCache.getMolangParser().parseExpression(str, false);
+            return GeckoLibCache.parseExpression(str, false);
         } catch (Throwable ex) {
             return FloatValue.ZERO;
+        }
+    }
+
+    /** Removes parent links that make a bone its own ancestor. Keeps every acyclic link untouched. */
+    static void breakBoneParentCycles(Map<String, String> parentMap) {
+        for (String bone : new ArrayList<>(parentMap.keySet())) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            String cur = parentMap.get(bone);
+            while (cur != null && !cur.isEmpty() && seen.add(cur)) {
+                if (cur.equals(bone)) {
+                    YesSteveModel.LOGGER.warn("[BPM] Model bone '{}' is its own ancestor (parent '{}'); detaching it from the hierarchy", bone, parentMap.get(bone));
+                    parentMap.put(bone, null);
+                    break;
+                }
+                cur = parentMap.get(cur);
+            }
         }
     }
 

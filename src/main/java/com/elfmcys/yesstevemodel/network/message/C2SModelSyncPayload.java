@@ -24,9 +24,10 @@ public class C2SModelSyncPayload {
         if (buf.readableBytes() > MAX_SYNC_PAYLOAD_BYTES) {
             throw new IllegalArgumentException("C2S model sync payload too large: " + buf.readableBytes());
         }
-        ByteBuffer data = ByteBuffer.allocateDirect(buf.readableBytes());
-        buf.readBytes(data);
-        return new C2SModelSyncPayload(data);
+        // Heap-буфер: direct-память освобождается только сборщиком, спам пакетами мог её исчерпать.
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        return new C2SModelSyncPayload(ByteBuffer.wrap(bytes));
     }
 
     public static void handle(C2SModelSyncPayload message, PacketContext ctx) {
