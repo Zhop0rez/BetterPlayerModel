@@ -116,7 +116,12 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
             this.hiddenModels.addAll(ServerConfig.CLIENT_NOT_DISPLAY_MODELS.get());
         }
         ClientModelManager.registerGuiWidget(this);
-        ClientModelManager.ensureLocalModelsLoaded();
+        // On a BPM server wait for the authoritative catalog, so its IDs can
+        // suppress matching local files before cards are created. Vanilla and
+        // pluginless servers still load the local catalog immediately.
+        if (!NetworkHandler.isClientConnected() || ClientModelManager.hasServerCatalog()) {
+            ClientModelManager.ensureLocalModelsLoaded();
+        }
         this.modelPackMap = new Object2ReferenceOpenHashMap<>(ClientModelManager.getModelPackMap());
     }
 
@@ -412,16 +417,11 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         addRenderableWidget(new IconButton(this.guiLeft + 397, this.guiTop + 5, 18, 18, 16, 16, button7 -> {
             Minecraft.getInstance().setScreen(new ExtraPlayerConfigScreen(this));
         }).setTooltipText("gui.better_player_model.config"));
+        boolean canUpload = ClientModelManager.isAllowUpload() && ClientModelManager.isOysmServer();
         IconButton importButton = new IconButton(this.guiLeft + 377, this.guiTop + 5, 18, 18, 0, 16, button8 -> {
-            ClientModelManager.reloadLocalModels(error -> {
-                if (this.minecraft != null && this.minecraft.player != null) {
-                    this.minecraft.player.displayClientMessage(error == null
-                            ? Component.translatable("gui.better_player_model.import.state.local_reload_complete")
-                            : error, false);
-                }
-                init();
-            });
+            Minecraft.getInstance().setScreen(new ModelUploadScreen(this));
         });
+        importButton.active = canUpload;
         importButton.setTooltipLines(java.util.Collections.singletonList(getImportTooltip()));
         addRenderableWidget(importButton);
 
@@ -437,6 +437,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         });
         reloadButton.setTooltipLines(java.util.Collections.singletonList(Component.translatable("gui.better_player_model.reload_local_models")));
         addRenderableWidget(reloadButton);
+        
         addRenderableWidget(new IconButton(this.guiLeft + 357, this.guiTop + 5, 18, 18, 16, 0, button9 -> {
             Minecraft.getInstance().setScreen(new ResourceStationScreen(this));
         }).setTooltipText("gui.better_player_model.resource_station.tooltip"));
@@ -519,7 +520,7 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         }
         if (this.needsInit) {
             this.needsInit = false;
-            init();
+            this.init();
         }
         GuiGraphics guiGraphics = extractor;
         renderTransparentBackground(extractor);

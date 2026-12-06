@@ -1,6 +1,7 @@
 package com.elfmcys.yesstevemodel.network.message;
 
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
+import com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -32,7 +33,11 @@ public class C2SRequestExecuteMolangPacket {
 
     public static void handle(C2SRequestExecuteMolangPacket message, PacketContext ctx) {
         if (ctx.isServerSide()) {
-            ctx.enqueueWork(() -> handleOnServer(message, ctx.getSender()));
+            ServerPlayer sender = ctx.getSender();
+            if (!ServerPacketRateLimiter.tryAcquire(sender, ServerPacketRateLimiter.Kind.EXECUTE_MOLANG)) {
+                return;
+            }
+            ctx.enqueueWork(() -> handleOnServer(message, sender));
         }
     }
 

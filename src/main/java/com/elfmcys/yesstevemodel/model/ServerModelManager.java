@@ -60,7 +60,6 @@ import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -77,7 +76,6 @@ public final class ServerModelManager {
     private static final long MAX_ACTIVE_UPLOAD_BYTES_HARD_CAP = 512L * 1024L * 1024L;
     private static final long MAX_MODEL_FILE_BYTES = 512L * 1024L * 1024L;
     private static final long MAX_PACK_ICON_BYTES = 4L * 1024L * 1024L;
-    private static final Pattern MODEL_ID_PATTERN = Pattern.compile("[a-z0-9_./-]+");
     private static final String EXT_YSM = ".ysm";
     private static final String EXT_ZIP = ".zip";
     private static final String EXT_7Z = ".7z";
@@ -108,7 +106,7 @@ public final class ServerModelManager {
      * so that the server file is sent to the player
      * Also can retrieve other server-side model info
      */
-    private static Map<String, ServerModelData> CACHE_NAME_INFO = Maps.newHashMap();
+    private static volatile Map<String, ServerModelData> CACHE_NAME_INFO = Maps.newHashMap();
 
     private static IntOpenHashSet modelHashSet = new IntOpenHashSet();
 
@@ -125,11 +123,11 @@ public final class ServerModelManager {
     public static byte[] serverKey;
     private static volatile boolean initialized = false;
 
-    private static RateLimiter bandwidthLimiter = null;
-    private static Semaphore threadLimiter = null;
+    private static volatile RateLimiter bandwidthLimiter = null;
+    private static volatile Semaphore threadLimiter = null;
     private static boolean limitsInitialized = false;
 
-    private static void initRateLimit() {
+    private static synchronized void initRateLimit() {
         if (!limitsInitialized) {
             try {
                 int mbps = ServerConfig.BANDWIDTH_LIMIT.get();
@@ -284,56 +282,108 @@ public final class ServerModelManager {
     }
 
     private static void extractBuiltinModels() {
-        if (Files.isDirectory(BUILT)) {
-            try (var s = Files.walk(BUILT)) {
-                s.sorted(Comparator.reverseOrder()).forEach(p -> {
-                    if (!p.equals(BUILT)) try { Files.deleteIfExists(p); } catch (IOException ignored) {}
-                });
-            } catch (IOException ignored) {}
-        }
+        // Инкрементальная распаковка: файлы перезаписываются только если содержимое изменилось,
+        // так mtime остаётся прежним и кэш метаданных/моделей не инвалидируется на каждом старте.
+        Set<Path> expected = new HashSet<>();
         try {
             Path assetsBuiltin = Platform.getMod(YesSteveModel.MOD_ID).findResource("assets", YesSteveModel.MOD_ID, "builtin").orElse(null);
 
             boolean extracted = false;
             if (assetsBuiltin != null && Files.isDirectory(assetsBuiltin)) {
                 try {
-                    extracted = extractBuiltinModelsFromPath(assetsBuiltin);
+                    extracted = extractBuiltinModelsFromPath(assetsBuiltin, expected);
                 } catch (Exception e) {
                     YesSteveModel.LOGGER.warn("[BPM] Failed to extract builtin models from mod path, falling back to resource index", e);
                 }
             }
 
             if (!extracted) {
-                extracted = extractBuiltinModelsFromResourceIndex();
+                expected.clear();
+                extracted = extractBuiltinModelsFromResourceIndex(expected);
             }
 
             if (!extracted) {
                 YesSteveModel.LOGGER.warn("[BPM] No builtin model resources were extracted");
+            } else {
+                pruneStaleBuiltinFiles(expected);
             }
         } catch (Exception e) {
             YesSteveModel.LOGGER.error("Failed to extract builtin models", e);
         }
     }
 
-    private static boolean extractBuiltinModelsFromPath(Path assetsBuiltin) throws IOException {
+    private static void pruneStaleBuiltinFiles(Set<Path> expected) {
+        if (!Files.isDirectory(BUILT)) {
+            return;
+        }
+        Path builtRoot = BUILT.toAbsolutePath().normalize();
+        try (Stream<Path> s = Files.walk(builtRoot)) {
+            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                if (p.equals(builtRoot)) {
+                    return;
+                }
+                try {
+                    if (Files.isDirectory(p)) {
+                        try (Stream<Path> children = Files.list(p)) {
+                            if (children.findAny().isEmpty()) {
+                                Files.deleteIfExists(p);
+                            }
+                        }
+                    } else if (!expected.contains(p.toAbsolutePath().normalize())) {
+                        Files.deleteIfExists(p);
+                    }
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException ignored) {
+        }
+    }
+
+    /**
+     * Пишет данные в dest только если содержимое отличается. Запись атомарная (tmp + move).
+     */
+    private static boolean writeBuiltinIfChanged(InputStream in, Path dest) throws IOException {
+        byte[] data = in.readAllBytes();
+        if (Files.isRegularFile(dest) && Files.size(dest) == data.length) {
+            byte[] existing = Files.readAllBytes(dest);
+            if (Arrays.equals(existing, data)) {
+                return false;
+            }
+        }
+        Files.createDirectories(dest.getParent());
+        Path tmp = dest.resolveSibling(dest.getFileName().toString() + ".tmp");
+        Files.write(tmp, data);
+        try {
+            Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+        }
+        return true;
+    }
+
+    private static boolean extractBuiltinModelsFromPath(Path assetsBuiltin, Set<Path> expected) throws IOException {
         final boolean[] extracted = {false};
+        Path builtRoot = BUILT.toAbsolutePath().normalize();
         try (Stream<Path> walker = Files.walk(assetsBuiltin)) {
             walker.forEach(src -> {
                 try {
                     Path relative = assetsBuiltin.relativize(src);
                     String relativePath = relative.toString().replace('\\', '/');
-                    if (relativePath.equals("index.txt")) {
+                    if (relativePath.equals("index.txt") || relativePath.isEmpty()) {
                         return;
                     }
-                    Path dest = ServerModelManager.BUILT.resolve(relative.toString());
+                    Path dest = builtRoot.resolve(relativePath).normalize();
+                    if (!dest.startsWith(builtRoot)) {
+                        return;
+                    }
                     if (Files.isDirectory(src)) {
                         Files.createDirectories(dest);
                     } else {
-                        Files.createDirectories(dest.getParent());
                         try (InputStream in = Files.newInputStream(src)) {
-                            Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
-                            extracted[0] = true;
+                            writeBuiltinIfChanged(in, dest);
                         }
+                        expected.add(dest);
+                        extracted[0] = true;
                     }
                 } catch (IOException e) {
                     YesSteveModel.LOGGER.warn("Failed to extract builtin: " + src.getFileName(), e);
@@ -343,7 +393,7 @@ public final class ServerModelManager {
         return extracted[0];
     }
 
-    private static boolean extractBuiltinModelsFromResourceIndex() throws IOException {
+    private static boolean extractBuiltinModelsFromResourceIndex(Set<Path> expected) throws IOException {
         try (InputStream indexStream = YesSteveModel.class.getResourceAsStream(BUILTIN_RESOURCE_INDEX)) {
             if (indexStream == null) {
                 return false;
@@ -368,8 +418,8 @@ public final class ServerModelManager {
                         YesSteveModel.LOGGER.warn("[BPM] Missing indexed builtin resource: {}", resourcePath);
                         continue;
                     }
-                    Files.createDirectories(dest.getParent());
-                    Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
+                    writeBuiltinIfChanged(in, dest);
+                    expected.add(dest);
                     extracted = true;
                 }
             }
@@ -445,7 +495,7 @@ public final class ServerModelManager {
             try {
                 Files.createDirectories(folder.toPath());
             } catch (Exception e) {
-                e.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
             }
         }
     }
@@ -459,6 +509,18 @@ public final class ServerModelManager {
         List<ServerModelData> allowedModels = new ArrayList<>();
         long lastActiveMs = System.currentTimeMillis();
         RateLimiter playerBandwidthLimiter;
+        // Хэши моделей, которые сервер объявил клиенту в пакетах 03; клиент может запросить только их.
+        final Set<UUID> catalogHashes = new HashSet<>();
+        // Сколько записей объявлено в пакетах 03 (с повторами: разные ID могут иметь один хэш) —
+        // верхняя граница размера запроса 04.
+        int catalogEntries = 0;
+        // Хэши, уже отправленные после последнего 03 (повторный запрос того же хэша игнорируется).
+        final Set<UUID> sentHashes = new HashSet<>();
+        // Очередь на отправку; один активный поток передачи на игрока.
+        final ArrayDeque<UUID> transferQueue = new ArrayDeque<>();
+        // Сколько ответов 04 ещё ожидается (по одному на каждый отправленный 03).
+        int pendingCatalogReplies = 0;
+        boolean transferActive = false;
 
         // TODO: could be persisted by UUID in the future; for now a fixed clientKey is generated on each join
         PlayerSyncState() {
@@ -494,7 +556,7 @@ public final class ServerModelManager {
                 state.lastActiveMs = System.currentTimeMillis();
                 byte[] packetBytes = new byte[data.remaining()];
                 data.get(packetBytes);
-                System.out.println("Server Handle packet, step=" + state.step + ", length=" + packetBytes.length);
+                YesSteveModel.LOGGER.debug("[BPM] Server handle packet, step={}, length={}", state.step, packetBytes.length);
 
                 if (state.step == 1) {
                     // Wait for Pong
@@ -510,7 +572,7 @@ public final class ServerModelManager {
                         if (buf.getRawBuf().readByte() != 0x02) return;
                     }
 
-                    YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Received Packet 02 (Pong) from player {}. Handshake step 1 complete, client next key exchanged. Decrypted packet length: {}", getPlayerName(uuid), packetBytes.length);
+                    YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Received Packet 02 (Pong) from player {}. Handshake step 1 complete, client next key exchanged. Decrypted packet length: {}", getPlayerName(uuid), packetBytes.length);
 
                     // Send available models
                     state.step = 2;
@@ -523,14 +585,38 @@ public final class ServerModelManager {
                         buf.skipGarbageHeader();
                         if (buf.getRawBuf().readByte() != 0x04) return;
 
-                        int numRequests = buf.readVarInt();
-                        List<long[]> requestedHashes = new ArrayList<>();
-                        for (int i = 0; i < numRequests; i++) {
-                            requestedHashes.add(new long[]{buf.readVarLong(), buf.readVarLong()});
+                        if (state.pendingCatalogReplies <= 0) {
+                            YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Ignoring unsolicited Packet 04 from player {}", getPlayerName(uuid));
+                            return;
                         }
-                        YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Received Packet 04 from player {}. Player requested {} models for download. Proceeding to send Packet 05.", getPlayerName(uuid), numRequests);
+                        state.pendingCatalogReplies--;
+
+                        int numRequests = buf.readVarInt();
+                        if (numRequests < 0 || numRequests > state.catalogEntries) {
+                            YesSteveModel.LOGGER.warn("[BPM-NET] SERVER: Player {} requested {} models, but only {} were offered. Ignoring.", getPlayerName(uuid), numRequests, state.catalogEntries);
+                            return;
+                        }
+                        int accepted = 0;
+                        // Модели с одинаковым содержимым (разные ID, один хэш): клиенты до 1.1.6 запрашивают такой
+                        // хэш по разу на каждую запись и ждут столько же ответов. Повторы внутри одного 04 ставятся
+                        // в очередь; хэш, уже отправленный или поставленный прежним запросом, пропускается.
+                        Set<UUID> queuedNow = new HashSet<>();
+                        for (int i = 0; i < numRequests; i++) {
+                            UUID key = new UUID(buf.readVarLong(), buf.readVarLong());
+                            if (!state.catalogHashes.contains(key) || state.sentHashes.contains(key)
+                                    || (state.transferQueue.contains(key) && !queuedNow.contains(key))) {
+                                continue;
+                            }
+                            queuedNow.add(key);
+                            state.transferQueue.add(key);
+                            accepted++;
+                        }
+                        YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Received Packet 04 from player {}. Requested {} models, queued {}.", getPlayerName(uuid), numRequests, accepted);
                         state.step = 3;
-                        sendPacket05(uuid, state, requestedHashes);
+                        if (!state.transferActive && !state.transferQueue.isEmpty()) {
+                            state.transferActive = true;
+                            sendPacket05(uuid, state);
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -539,37 +625,51 @@ public final class ServerModelManager {
         }
     }
 
+    /**
+     * Все полные пересканирования (/reload, старт, импорт) идут строго по одному: иначе параллельный
+     * скан удаляет кэш-файлы, которые другой скан только что записал, и портит packs/metadataCache.
+     */
+    private static final Object MODEL_SCAN_LOCK = new Object();
+    private static final Set<String> scanSeenCacheKeys = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Полный скан built/custom/auth. Вызывать только под MODEL_SCAN_LOCK.
+     */
+    private static ModelLoadResult performFullScan() {
+        Map<String, ServerModelData> loadedModels = Collections.synchronizedMap(new LinkedHashMap<>());
+        Set<String> authIds = Collections.synchronizedSet(new HashSet<>());
+        Set<String> validCacheFiles = Collections.synchronizedSet(new HashSet<>());
+        scanSeenCacheKeys.clear();
+
+        // Паки собираются в отдельную карту и подменяются целиком: каталог (03) никогда не видит пустой packs.
+        Map<String, ServerPackData> newPacks = new ConcurrentHashMap<>();
+        scanDirectoryPacks(BUILT, newPacks);
+        scanDirectoryPacks(CUSTOM, newPacks);
+        scanDirectoryPacks(AUTH, newPacks);
+        packs.keySet().retainAll(newPacks.keySet());
+        packs.putAll(newPacks);
+
+        scanDirectoryModels(BUILT, CACHE_SERVER, loadedModels, authIds, validCacheFiles, false);
+        scanDirectoryModels(CUSTOM, CACHE_SERVER, loadedModels, authIds, validCacheFiles, false);
+        scanDirectoryModels(AUTH, CACHE_SERVER, loadedModels, authIds, validCacheFiles, true);
+        cleanupServerCache(validCacheFiles);
+        pruneMetadataCache();
+
+        AUTH_MODELS = authIds;
+        return new ModelLoadResult(true, null, loadedModels, authIds.toArray(new String[0]));
+    }
+
     public static boolean nativeLoadModels(Object callback) {
-        try {
-            Map<String, ServerModelData> loadedModels = Collections.synchronizedMap(new LinkedHashMap<>());
-            Set<String> authIds = Collections.synchronizedSet(new HashSet<>());
-            Set<String> validCacheFiles = Collections.synchronizedSet(new HashSet<>());
-
-            packs.clear();
-            scanDirectoryPacks(BUILT);
-            scanDirectoryPacks(CUSTOM);
-            scanDirectoryPacks(AUTH);
-
-            scanDirectoryModels(BUILT, CACHE_SERVER, loadedModels, authIds, validCacheFiles, false);
-            scanDirectoryModels(CUSTOM, CACHE_SERVER, loadedModels, authIds, validCacheFiles, false);
-            scanDirectoryModels(AUTH, CACHE_SERVER, loadedModels, authIds, validCacheFiles, true);
-            try (Stream<Path> stream = Files.list(CACHE_SERVER)) {
-                stream.forEach(file -> {
-                    if (!validCacheFiles.contains(file.getFileName().toString())) {
-                        try { Files.deleteIfExists(file); } catch (Exception ignored) {}
-                    }
-                });
-            } catch (Exception ignored) {}
-
-            ModelLoadResult result = new ModelLoadResult(true, null, loadedModels, authIds.toArray(new String[0]));
-            AUTH_MODELS = authIds;
-
-            onModelLoadComplete(result, callback);
-            saveMetadataCache();
-            return true;
-        } catch (Exception e) {
-            YesSteveModel.LOGGER.error("[BPM] Model loading failed", e);
-            return false;
+        synchronized (MODEL_SCAN_LOCK) {
+            try {
+                ModelLoadResult result = performFullScan();
+                onModelLoadComplete(result, callback);
+                saveMetadataCache();
+                return true;
+            } catch (Exception e) {
+                YesSteveModel.LOGGER.error("[BPM] Model loading failed", e);
+                return false;
+            }
         }
     }
 
@@ -579,13 +679,36 @@ public final class ServerModelManager {
         List<ScanTask> tasks = new ArrayList<>();
         gatherTasks(baseDir, baseDir, tasks, isAuth);
 
-        tasks.parallelStream().forEach(task -> {
+        // Параллелизм ограничен памятью: каждая задача держит распакованную модель целиком.
+        // Раньше общий ForkJoinPool брал все ядра и на сервере с малым -Xmx ловил OOM.
+        int parallelism = getModelLoadParallelism();
+        java.util.concurrent.ForkJoinPool loadPool = new java.util.concurrent.ForkJoinPool(parallelism);
+        try {
+            loadPool.submit(() -> tasks.parallelStream().forEach(task -> scanModelTask(task, baseDir, cacheDir, loaded, authIds, validCaches, isAuth))).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.ExecutionException e) {
+            YesSteveModel.LOGGER.error("[BPM] Model scan failed in " + baseDir, e.getCause());
+        } finally {
+            loadPool.shutdown();
+        }
+    }
+
+    private static int getModelLoadParallelism() {
+        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+        long gib = Math.max(1L, Runtime.getRuntime().maxMemory() / (1024L * 1024L * 1024L));
+        return (int) Math.max(1L, Math.min(cpus, gib));
+    }
+
+    private static void scanModelTask(ScanTask task, Path baseDir, Path cacheDir, Map<String, ServerModelData> loaded, Set<String> authIds, Set<String> validCaches, boolean isAuth) {
+        {
             try {
                 if (task.isDir) {
                     long[] fingerprint = getDirectoryFingerprint(task.path);
                     long dirSize = fingerprint[0];
                     long dirLastModified = fingerprint[1];
                     String cacheKey = baseDir.getFileName().toString() + ":" + baseDir.relativize(task.path).toString().replace('\\', '/');
+                    scanSeenCacheKeys.add(cacheKey);
 
                     ModelCacheEntry cacheEntry;
                     synchronized (metadataCache) {
@@ -636,6 +759,7 @@ public final class ServerModelManager {
                     long fileSize = Files.size(task.path);
                     long lastModified = Files.getLastModifiedTime(task.path).toMillis();
                     String cacheKey = baseDir.getFileName().toString() + ":" + baseDir.relativize(task.path).toString().replace('\\', '/');
+                    scanSeenCacheKeys.add(cacheKey);
 
                     ModelCacheEntry cacheEntry;
                     synchronized (metadataCache) {
@@ -678,10 +802,10 @@ public final class ServerModelManager {
             } catch (Exception e) {
                 YesSteveModel.LOGGER.error("Failed to load model at: " + task.path, e);
             }
-        });
+        }
     }
 
-    private static void scanDirectoryPacks(Path baseDir) {
+    private static void scanDirectoryPacks(Path baseDir, Map<String, ServerPackData> target) {
         if (baseDir == null || !Files.isDirectory(baseDir)) return;
         try (var stream = Files.walk(baseDir, 1)) {
             stream.filter(Files::isDirectory).forEach(path -> {
@@ -720,7 +844,7 @@ public final class ServerModelManager {
                             packData.iconHeight = dims[1];
                             packData.iconFormat = 2; // 2=PNG
                         }
-                        packs.put(packData.folderPath, packData);
+                        target.put(packData.folderPath, packData);
                     } catch (Exception e) {
                         YesSteveModel.LOGGER.error("Failed to load pack metadata: " + packJson, e);
                     }
@@ -956,9 +1080,9 @@ public final class ServerModelManager {
                                 state.lastActiveMs = System.currentTimeMillis();
                             }
 
-                            YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Initiating model sync handshake with player {}. Sending Packet 01 (Public Key Exchange). Size: {} bytes.", getPlayerName(uuid), result.data().length);
+                            YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Initiating model sync handshake with player {}. Sending Packet 01 (Public Key Exchange). Size: {} bytes.", getPlayerName(uuid), result.data().length);
 
-                            if (sendModelData(uuid, ByteBuffer.wrap(result.data()), new PendingTransfer())) {
+                            if (sendModelData(uuid, ByteBuffer.wrap(result.data()))) {
                                 Set<String> delivered = deliveredModelIds.computeIfAbsent(uuid, ignored -> ConcurrentHashMap.newKeySet());
                                 for (ServerModelData model : state.allowedModels) {
                                     delivered.add(model.getModelId());
@@ -987,7 +1111,7 @@ public final class ServerModelManager {
         });
     }
 
-    private static void sendPacket03(UUID uuid, PlayerSyncState state, java.util.Collection<ServerModelData> modelsToSend) {
+    private static void sendPacket03(UUID uuid, PlayerSyncState state, Collection<ServerModelData> modelsToSend) {
         int garbageLen = 16 + theRandom.nextInt(48);
         byte[] garbage = new byte[garbageLen];
         theRandom.nextBytes(garbage);
@@ -1002,9 +1126,11 @@ public final class ServerModelManager {
             outBuf.getRawBuf().writeBytes(state.clientKey);
 
             outBuf.writeVarInt(modelsToSend.size());
+            state.catalogEntries += modelsToSend.size();
             for (ServerModelData model : modelsToSend) {
                 String sha256 = model.getLoadedModelData().getModelHash();
                 long[] hashes = YsmCrypt.calculateModelHashes(sha256, serverKey);
+                state.catalogHashes.add(new UUID(hashes[0], hashes[1]));
                 outBuf.writeVarLong(hashes[0]);
                 outBuf.writeVarLong(hashes[1]);
                 outBuf.writeString(model.getModelId());
@@ -1057,84 +1183,136 @@ public final class ServerModelManager {
             outBuf.writeVarInt(0);  // \0
 
             YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), state.clientNextKey, false);
-            YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Sending Packet 03 (Catalog) to player {}. Catalog contains {} allowed models, {} packs. Total encrypted packet size: {} bytes.", getPlayerName(uuid), state.allowedModels.size(), packs.size(), result.data().length);
-            sendModelData(uuid, ByteBuffer.wrap(result.data()), new PendingTransfer());
+            YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Sending Packet 03 (Catalog) to player {}. Catalog contains {} models, {} packs. Total encrypted packet size: {} bytes.", getPlayerName(uuid), modelsToSend.size(), packs.size(), result.data().length);
+            // Новый каталог: клиент ответит одним 04 и может заново запросить модели, которых у него нет.
+            state.sentHashes.clear();
+            state.pendingCatalogReplies++;
+            sendModelData(uuid, ByteBuffer.wrap(result.data()));
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
     }
 
-    private static void sendPacket05(UUID uuid, PlayerSyncState state, List<long[]> requestedHashes) {
+    /**
+     * Отправляет модели из state.transferQueue. Вызывается под syncStates с transferActive=true;
+     * поток сам снимает флаг, когда очередь опустела. Семафор threadLimiter держится только на время
+     * чтения и шифрования одной модели, а не на всё время передачи (медленный клиент не блокирует остальных).
+     */
+    private static void sendPacket05(UUID uuid, PlayerSyncState state) {
         YSMThreadPool.submitSync(() -> {
             try {
-                threadLimiter.acquire();
+                while (true) {
+                    UUID key;
+                    synchronized (syncStates) {
+                        key = state.transferQueue.poll();
+                        if (key == null || syncStates.get(uuid) != state) {
+                            state.transferActive = false;
+                            return;
+                        }
+                        state.sentHashes.add(key);
+                    }
 
-                PendingTransfer transfer = new PendingTransfer();
-
-                for (long[] hashes : requestedHashes) {
-                    long hash1 = hashes[0];
-                    long hash2 = hashes[1];
+                    long hash1 = key.getMostSignificantBits();
+                    long hash2 = key.getLeastSignificantBits();
                     String fileName = String.format("%016x%016x", hash1, hash2);
                     Path file = ServerModelManager.CACHE_SERVER.resolve(fileName);
+                    if (!Files.exists(file)) {
+                        YesSteveModel.LOGGER.warn("[BPM-NET] SERVER: Requested model cache '{}' is missing for player {}", fileName, getPlayerName(uuid));
+                        continue;
+                    }
 
-                    if (!Files.exists(file)) continue;
-
-                    byte[] fileData = readLimitedFileBytes(file, MAX_MODEL_FILE_BYTES);
-                    int totalSize = fileData.length;
-                    int maxChunkSize = 30720;
-                    int chunkCount = (totalSize + maxChunkSize - 1) / maxChunkSize;
-                    int chunkSize = (totalSize + chunkCount - 1) / chunkCount;
-
-                    YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Sending model file '{}' (hash: {}) to player {}. Total size: {} bytes, chunks: {}, chunk size: {} bytes.", fileName, hash1 + "_" + hash2, getPlayerName(uuid), totalSize, chunkCount, chunkSize);
-
-                    int offset = 0;
-
-                    while (offset < totalSize) {
-                        int length = Math.min(chunkSize, totalSize - offset);
-
-                        int garbageLen = 16 + theRandom.nextInt(48);
-                        byte[] garbage = new byte[garbageLen];
-                        theRandom.nextBytes(garbage);
-
-                        try (YSMByteBuf outBuf = new YSMByteBuf(Unpooled.buffer())) {
-                            outBuf.writeGarbageHeader(garbageLen, garbage);
-                            outBuf.writeVarInt(5); // Type
-                            outBuf.writeVarLong(hash1);
-                            outBuf.writeVarLong(hash2);
-                            outBuf.writeVarInt(totalSize);
-                            outBuf.writeVarInt(offset);
-                            outBuf.writeVarInt(length);
-                            outBuf.getRawBuf().writeBytes(fileData, offset, length);
-                            YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), state.key1, false);
-
-                            if (bandwidthLimiter != null) {
-                                bandwidthLimiter.acquire(result.data().length);
-                            }
-                            if (state.playerBandwidthLimiter != null) {
-                                state.playerBandwidthLimiter.acquire(result.data().length);
-                            }
-
-
-                            // Stream chunks
-                            boolean success = sendModelData(uuid, ByteBuffer.wrap(result.data()), transfer);
-                            if (success) {
-                                YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Sent chunk {}/{} ({} bytes) of model '{}' to player {}.", offset + length, totalSize, result.data().length, fileName, getPlayerName(uuid));
-                                offset += length;
-                            } else {
-                                if (getPlayerConnection(uuid) == null) {
-                                    YesSteveModel.LOGGER.warn("[BPM-NET] SERVER: Player {} disconnected during model transfer. Aborting.", uuid);
-                                    return;
-                                }
-                                try { Thread.sleep(5); } catch (InterruptedException e) {}
+                    List<byte[]> encryptedChunks = new ArrayList<>();
+                    int totalSize;
+                    threadLimiter.acquire();
+                    try {
+                        byte[] fileData = readLimitedFileBytes(file, MAX_MODEL_FILE_BYTES);
+                        totalSize = fileData.length;
+                        if (totalSize == 0) {
+                            continue;
+                        }
+                        int maxChunkSize = 30720;
+                        int chunkCount = (totalSize + maxChunkSize - 1) / maxChunkSize;
+                        int chunkSize = (totalSize + chunkCount - 1) / chunkCount;
+                        for (int offset = 0; offset < totalSize; offset += chunkSize) {
+                            int length = Math.min(chunkSize, totalSize - offset);
+                            int garbageLen = 16 + theRandom.nextInt(48);
+                            byte[] garbage = new byte[garbageLen];
+                            theRandom.nextBytes(garbage);
+                            try (YSMByteBuf outBuf = new YSMByteBuf(Unpooled.buffer())) {
+                                outBuf.writeGarbageHeader(garbageLen, garbage);
+                                outBuf.writeVarInt(5); // Type
+                                outBuf.writeVarLong(hash1);
+                                outBuf.writeVarLong(hash2);
+                                outBuf.writeVarInt(totalSize);
+                                outBuf.writeVarInt(offset);
+                                outBuf.writeVarInt(length);
+                                outBuf.getRawBuf().writeBytes(fileData, offset, length);
+                                encryptedChunks.add(YsmCrypt.encrypt(outBuf.toArray(), state.key1, false).data());
                             }
                         }
+                    } catch (IOException e) {
+                        YesSteveModel.LOGGER.warn("[BPM-NET] SERVER: Failed to prepare model '{}' for player {}: {}", fileName, getPlayerName(uuid), e.toString());
+                        continue;
+                    } finally {
+                        threadLimiter.release();
                     }
-                    YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Finished sending all chunks of model '{}' to player {}.", fileName, getPlayerName(uuid));
+
+                    YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Sending model '{}' to player {}. Total size: {} bytes, chunks: {}.", fileName, getPlayerName(uuid), totalSize, encryptedChunks.size());
+
+                    long pausedNanos = 0L;
+                    for (int i = 0; i < encryptedChunks.size(); ) {
+                        byte[] chunk = encryptedChunks.get(i);
+                        // Сначала ждём, пока канал игрока примет данные, и только потом тратим лимит скорости:
+                        // игрок с медленной связью не должен копить модели в памяти сервера впереди игровых
+                        // пакетов (keepalive и т.п.) и не должен забирать общий лимит у остальных.
+                        long waited = awaitWritable(uuid, state);
+                        if (waited < 0L) {
+                            YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Player {} left or resynced during model transfer. Aborting.", uuid);
+                            synchronized (syncStates) {
+                                state.transferActive = false;
+                                state.transferQueue.clear();
+                            }
+                            return;
+                        }
+                        pausedNanos += waited;
+                        if (bandwidthLimiter != null) {
+                            bandwidthLimiter.acquire(chunk.length);
+                        }
+                        if (state.playerBandwidthLimiter != null) {
+                            state.playerBandwidthLimiter.acquire(chunk.length);
+                        }
+                        // Лимит уже списан за этот кусок: повторная попытка отправки его не списывает.
+                        while (!sendModelData(uuid, ByteBuffer.wrap(chunk))) {
+                            if (getPlayerConnection(uuid) == null) {
+                                YesSteveModel.LOGGER.warn("[BPM-NET] SERVER: Player {} disconnected during model transfer. Aborting.", uuid);
+                                synchronized (syncStates) {
+                                    state.transferActive = false;
+                                    state.transferQueue.clear();
+                                }
+                                return;
+                            }
+                            try {
+                                Thread.sleep(5);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                synchronized (syncStates) {
+                                    state.transferActive = false;
+                                }
+                                return;
+                            }
+                        }
+                        i++;
+                    }
+                    if (pausedNanos >= 1_000_000_000L) {
+                        YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Model '{}' to player {} waited {} ms for a congested connection.", fileName, getPlayerName(uuid), pausedNanos / 1_000_000L);
+                    }
+                    YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Finished sending model '{}' to player {}.", fileName, getPlayerName(uuid));
                 }
             } catch (Exception e) {
                 YesSteveModel.LOGGER.error("Failed to send model chunks to " + uuid, e);
-            } finally {
-                threadLimiter.release();
+                synchronized (syncStates) {
+                    state.transferActive = false;
+                }
             }
         });
     }
@@ -1163,7 +1341,7 @@ public final class ServerModelManager {
                 }
 
                 byte[] cacheData = readLimitedFileBytes(cacheFile, MAX_MODEL_FILE_BYTES);
-                byte[] clearText = YsmCrypt.read(cacheData, serverKey);
+                byte[] clearText = YsmCrypt.readInPlace(cacheData, serverKey);
 
                 int coreDataLength;
                 try (YSMBinaryDeserializer deserializer = new YSMBinaryDeserializer(clearText, 32)) {
@@ -1225,6 +1403,24 @@ public final class ServerModelManager {
         }
     }
 
+    public static int getModelUploadPermissionLevel() {
+        try {
+            return ServerConfig.MODEL_UPLOAD_PERMISSION_LEVEL.get();
+        } catch (IllegalStateException e) {
+            return 2;
+        }
+    }
+
+    /**
+     * Загрузка разрешена в конфиге и у игрока достаточный уровень прав (по умолчанию оператор).
+     */
+    public static boolean isModelUploadAllowed(@Nullable ServerPlayer player) {
+        if (player == null || !isModelUploadAllowed()) {
+            return false;
+        }
+        return com.elfmcys.yesstevemodel.util.YSMMessageFormatter.hasPermission(player, getModelUploadPermissionLevel());
+    }
+
     public static int getModelUploadMaxBytes() {
         try {
             return Math.max(1, ServerConfig.MODEL_UPLOAD_MAX_MB.get()) * 1024 * 1024;
@@ -1246,7 +1442,7 @@ public final class ServerModelManager {
         if (!isModelUploadAllowed()) {
             return UploadStartResult.reject((byte) 6, "Model import disabled");
         }
-        if (sender == null || !NetworkHandler.isPlayerConnected(sender)) {
+        if (sender == null || !NetworkHandler.isPlayerConnected(sender) || !isModelUploadAllowed(sender)) {
             return UploadStartResult.reject((byte) 3, "No import permission");
         }
         String modelId = normalizeUploadedModelId(requestedModelId);
@@ -1338,7 +1534,7 @@ public final class ServerModelManager {
         }
         System.arraycopy(data, 0, state.data, offset, data.length);
         state.receivedBytes += data.length;
-        YesSteveModel.LOGGER.info("[BPM-NET] SERVER: Received chunk offset {}/{} ({} bytes) from player '{}' for upload ID {}.", offset, state.data.length, data.length, sender.getScoreboardName(), uploadId);
+        YesSteveModel.LOGGER.debug("[BPM-NET] SERVER: Received chunk offset {}/{} ({} bytes) from player '{}' for upload ID {}.", offset, state.data.length, data.length, sender.getScoreboardName(), uploadId);
     }
 
     public static UploadFinishResult finishModelUpload(ServerPlayer sender, long uploadId) {
@@ -1378,30 +1574,36 @@ public final class ServerModelManager {
                 rawModel.metadata.name,
                 rawModel.metadata.authors.size());
 
-        try {
-            if (processAndCacheModel(state.modelId, rawModel, CACHE_SERVER, false, new HashSet<>()) == null) {
-                return UploadFinishResult.reject(uploadId, (byte) 2, "Server failed to cache model");
-            }
-            Path target = CUSTOM.resolve(state.modelId + extensionFor(state.importKind)).normalize();
-            Path customRoot = CUSTOM.toAbsolutePath().normalize();
-            Path absoluteTarget = target.toAbsolutePath().normalize();
-            if (!absoluteTarget.startsWith(customRoot)) {
-                return UploadFinishResult.reject(uploadId, (byte) 6, "Server rejected write");
-            }
-            Files.createDirectories(absoluteTarget.getParent());
-            Path temp = Files.createTempFile(absoluteTarget.getParent(), absoluteTarget.getFileName().toString(), ".tmp");
-            Files.write(temp, state.data);
+        ModelLoadResult reloadResult;
+        synchronized (MODEL_SCAN_LOCK) {
             try {
-                Files.move(temp, absoluteTarget, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temp, absoluteTarget, StandardCopyOption.REPLACE_EXISTING);
+                Path target = CUSTOM.resolve(state.modelId + extensionFor(state.importKind)).normalize();
+                Path customRoot = CUSTOM.toAbsolutePath().normalize();
+                Path absoluteTarget = target.toAbsolutePath().normalize();
+                if (!absoluteTarget.startsWith(customRoot)) {
+                    return UploadFinishResult.reject(uploadId, (byte) 6, "Server rejected write");
+                }
+                if (CACHE_NAME_INFO.containsKey(state.modelId) || Files.exists(absoluteTarget)) {
+                    return UploadFinishResult.reject(uploadId, (byte) 1, "Model ID already exists");
+                }
+                if (processAndCacheModel(state.modelId, rawModel, CACHE_SERVER, false, new HashSet<>()) == null) {
+                    return UploadFinishResult.reject(uploadId, (byte) 2, "Server failed to cache model");
+                }
+                Files.createDirectories(absoluteTarget.getParent());
+                Path temp = Files.createTempFile(absoluteTarget.getParent(), absoluteTarget.getFileName().toString(), ".tmp");
+                Files.write(temp, state.data);
+                try {
+                    Files.move(temp, absoluteTarget, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(temp, absoluteTarget, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception e) {
+                YesSteveModel.LOGGER.error("[BPM] Failed to store imported model: " + state.modelId, e);
+                return UploadFinishResult.reject(uploadId, (byte) 3, e.getMessage());
             }
-        } catch (Exception e) {
-            YesSteveModel.LOGGER.error("[BPM] Failed to store imported model: " + state.modelId, e);
-            return UploadFinishResult.reject(uploadId, (byte) 3, e.getMessage());
-        }
 
-        ModelLoadResult reloadResult = reloadModelsAfterImport();
+            reloadResult = reloadModelsAfterImport();
+        }
         if (!reloadResult.isSuccess()) {
             Component errorMessage = reloadResult.getErrorMessage();
             return UploadFinishResult.reject(uploadId, (byte) 8, errorMessage == null ? "Imported model scan failed" : errorMessage.getString());
@@ -1426,22 +1628,10 @@ public final class ServerModelManager {
     }
 
     private static ModelLoadResult reloadModelsAfterImport() {
-        Map<String, ServerModelData> loadedModels = Collections.synchronizedMap(new LinkedHashMap<>());
-        Set<String> authIds = Collections.synchronizedSet(new HashSet<>());
-        Set<String> validCacheFiles = Collections.synchronizedSet(new HashSet<>());
-
         try {
-            packs.clear();
-            scanDirectoryPacks(BUILT);
-            scanDirectoryPacks(CUSTOM);
-            scanDirectoryPacks(AUTH);
-
-            scanDirectoryModels(BUILT, CACHE_SERVER, loadedModels, authIds, validCacheFiles, false);
-            scanDirectoryModels(CUSTOM, CACHE_SERVER, loadedModels, authIds, validCacheFiles, false);
-            scanDirectoryModels(AUTH, CACHE_SERVER, loadedModels, authIds, validCacheFiles, true);
-            cleanupServerCache(validCacheFiles);
-            ModelLoadResult result = new ModelLoadResult(true, null, loadedModels, authIds.toArray(new String[0]));
+            ModelLoadResult result = performFullScan();
             onModelLoadComplete(result, null);
+            saveMetadataCache();
             return result;
         } catch (Exception e) {
             YesSteveModel.LOGGER.error("[BPM] Failed to reload models after import", e);
@@ -1550,10 +1740,18 @@ public final class ServerModelManager {
                 }
             }
         } while (stripped);
-        normalized = normalized.replaceAll("[^a-z0-9_./-]+", "_");
         normalized = normalized.replaceAll("/+", "/");
-        if (normalized.isBlank() || normalized.contains("..") ) {
+        // Preserve Unicode names: ASCII-only normalization collapsed different
+        // catalog entries onto the same model id.
+        if (normalized.isBlank() || normalized.contains("..") || normalized.indexOf('\0') >= 0) {
             return null;
+        }
+        for (int i = 0; i < normalized.length(); i++) {
+            char c = normalized.charAt(i);
+            if (Character.isISOControl(c) || c == ':' || c == '*' || c == '?' || c == '"'
+                    || c == '<' || c == '>' || c == '|') {
+                return null;
+            }
         }
         return normalized;
     }
@@ -1669,10 +1867,10 @@ public final class ServerModelManager {
         return ((ServerCommonPacketListenerImplAccessor) serverGamePacketListenerImpl).ysm$getConnection();
     }
 
-    private static boolean sendModelData(UUID uuid, ByteBuffer byteBuffer, PendingTransfer pendingTransfer) {
+    private static boolean sendModelData(UUID uuid, ByteBuffer byteBuffer) {
         Connection connection = getPlayerConnection(uuid);
         if (connection != null) {
-            return sendPacketReliably(connection, NetworkHandler.toClientboundPacket(new S2CModelSyncPayload(byteBuffer)), pendingTransfer);
+            return sendPacketReliably(connection, NetworkHandler.toClientboundPacket(new S2CModelSyncPayload(byteBuffer)));
         }
         return false;
     }
@@ -1681,61 +1879,47 @@ public final class ServerModelManager {
         return NetworkHandler.toClientboundPacket(new S2CModelSyncPayload(byteBuffer));
     }
 
-    private static boolean sendPacketToPlayer(UUID uuid, Object obj, PendingTransfer pendingTransfer) {
-        Connection connection = getPlayerConnection(uuid);
-        if (connection != null) {
-            return sendPacketReliably(connection, obj, pendingTransfer);
+    private static boolean sendPacketReliably(Connection connection, Object obj) {
+        if (!connection.isConnected()) {
+            return false;
         }
-        return false;
+        try {
+            connection.send((Packet<?>) obj);
+            return true;
+        } catch (Throwable th) {
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", th);
+            return false;
+        }
     }
 
-    private static boolean sendPacketReliably(Connection connection, Object obj, PendingTransfer pendingTransfer) {
-        if (!pendingTransfer.hasStarted) {
-            pendingTransfer.hasStarted = true;
-            pendingTransfer.pendingBytes = ((ConnectionAccessor) connection).ysm$getChannel().unsafe().outboundBuffer().totalPendingWriteBytes() + 65536;
-        }
+    private static final long WRITABLE_POLL_MS = 5L;
 
-        final AtomicInteger atomicInteger = new AtomicInteger(0);
-        while (connection.isConnected()) {
-            if (((ConnectionAccessor) connection).ysm$getChannel().unsafe().outboundBuffer().size() > pendingTransfer.pendingBytes) {
-                if (!YSMThreadPool.awaitTermination(10)) {
-                    return false;
-                }
-            } else {
-                try {
-                    // MC 26.x: connection.send signature changed (expects ChannelFutureListener)
-                    connection.send((Packet<?>) obj);
-                    atomicInteger.set(1);
-                    /* new PacketSendListener() {
-                        public void onSuccess() {
-                            atomicInteger.set(1);
-                            // PacketSendListener.super.onSuccess();
-                        }
-                        @Nullable
-                        public Packet<?> onFailure() {
-                            atomicInteger.set(-1);
-                            return null;
-                        }
-                    }); */
-                    while (atomicInteger.get() == 0) {
-                        if (!YSMThreadPool.awaitTermination(5)) {
-                            return false;
-                        }
-                    }
-                    if (atomicInteger.get() == 1) {
-                        return true;
-                    }
-                    if (!YSMThreadPool.awaitTermination(100)) {
-                        return false;
-                    }
-                    atomicInteger.set(0);
-                } catch (Throwable th) {
-                    th.printStackTrace();
-                    return false;
-                }
+    /**
+     * Ждёт, пока исходящий буфер Netty игрока не опустится ниже high watermark (Channel#isWritable).
+     * Возвращает время ожидания в наносекундах или -1, если игрок отключился, его сессия синхронизации
+     * заменилась (перезаход) или поток прерван. Вызывать только из потоков BPM Sync, не из потока Netty.
+     */
+    private static long awaitWritable(UUID uuid, PlayerSyncState state) {
+        long started = 0L;
+        while (true) {
+            Connection connection = getPlayerConnection(uuid);
+            if (connection == null || !connection.isConnected() || syncStates.get(uuid) != state) {
+                return -1L;
+            }
+            io.netty.channel.Channel channel = ((ConnectionAccessor) connection).ysm$getChannel();
+            if (channel == null || channel.isWritable() || channel.eventLoop().inEventLoop()) {
+                return started == 0L ? 0L : System.nanoTime() - started;
+            }
+            if (started == 0L) {
+                started = System.nanoTime();
+            }
+            try {
+                Thread.sleep(WRITABLE_POLL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return -1L;
             }
         }
-        return false;
     }
 
     public static Pair<String, String> getDefaultModelConfig() {
@@ -1767,15 +1951,23 @@ public final class ServerModelManager {
         if (textures.isEmpty()) {
             return null;
         }
-        String normalizedRequested = normalizeTextureId(requestedTexture);
-        if (normalizedRequested != null && textures.contains(normalizedRequested)) {
-            return normalizedRequested;
-        }
-        String modelDefault = normalizeTextureId(modelData.getLoadedModelData().getModelProperties().getDefaultTexture());
-        if (modelDefault != null && textures.contains(modelDefault)) {
-            return modelDefault;
-        }
+        String requested = findTextureId(textures, requestedTexture);
+        if (requested != null) return requested;
+        String modelDefault = findTextureId(textures, modelData.getLoadedModelData().getModelProperties().getDefaultTexture());
+        if (modelDefault != null) return modelDefault;
+        String conventionalTexture = findTextureId(textures, "texture");
+        if (conventionalTexture != null) return conventionalTexture;
         return textures.get(0);
+    }
+
+    @Nullable
+    private static String findTextureId(List<String> textures, @Nullable String requestedTexture) {
+        if (requestedTexture == null) return null;
+        if (textures.contains(requestedTexture)) return requestedTexture;
+        String normalized = normalizeTextureId(requestedTexture);
+        if (normalized != null && textures.contains(normalized)) return normalized;
+        if (normalized != null && textures.contains(normalized + ".png")) return normalized + ".png";
+        return null;
     }
 
     @Nullable
@@ -1818,15 +2010,6 @@ public final class ServerModelManager {
                     modelInfoCap.retainAnimationKeys(modelHashSet);
                 });
             });
-        }
-    }
-
-    private static class PendingTransfer {
-        public long pendingBytes;
-
-        public boolean hasStarted = false;
-
-        private PendingTransfer() {
         }
     }
 
@@ -1906,7 +2089,15 @@ public final class ServerModelManager {
         public CachedModelData cachedData;
     }
 
+    /**
+     * Bump when parsing changes what is stored in CachedModelData (e.g. the
+     * texture list); older caches are then rebuilt from the model files once.
+     * 2: arrow.png removed from player textures of old .ysm models.
+     */
+    private static final int METADATA_CACHE_VERSION = 2;
+
     public static class MetadataCacheWrapper {
+        public int cacheVersion;
         public String serverKeyBase64;
         public Map<String, ModelCacheEntry> entries = new HashMap<>();
     }
@@ -1932,14 +2123,21 @@ public final class ServerModelManager {
     }
 
     private static void loadMetadataCache() {
-        metadataCache.clear();
+        synchronized (metadataCache) {
+            metadataCache.clear();
+            cacheModified = false;
+        }
         if (Files.exists(METADATA_CACHE_FILE)) {
             try {
                 String jsonStr = Files.readString(METADATA_CACHE_FILE, StandardCharsets.UTF_8);
                 MetadataCacheWrapper wrapper = YesSteveModel.GSON.fromJson(jsonStr, MetadataCacheWrapper.class);
                 String currentKeyBase64 = Base64.getEncoder().encodeToString(serverKey);
-                if (wrapper != null && currentKeyBase64.equals(wrapper.serverKeyBase64)) {
-                    metadataCache.putAll(wrapper.entries);
+                if (wrapper != null && wrapper.entries != null && wrapper.cacheVersion != METADATA_CACHE_VERSION) {
+                    YesSteveModel.LOGGER.info("[BPM] Server model metadata cache is from an older version, rebuilding it once.");
+                } else if (wrapper != null && wrapper.entries != null && currentKeyBase64.equals(wrapper.serverKeyBase64)) {
+                    synchronized (metadataCache) {
+                        metadataCache.putAll(wrapper.entries);
+                    }
                 } else {
                     YesSteveModel.LOGGER.warn("[BPM] Server key mismatch or cache empty, invalidating server model metadata cache.");
                 }
@@ -1949,16 +2147,40 @@ public final class ServerModelManager {
         }
     }
 
+    /**
+     * Удаляет записи о моделях, которых не было в последнем полном скане (удалённые/переименованные).
+     */
+    private static void pruneMetadataCache() {
+        synchronized (metadataCache) {
+            if (metadataCache.keySet().retainAll(scanSeenCacheKeys)) {
+                cacheModified = true;
+            }
+        }
+    }
+
     private static void saveMetadataCache() {
-        if (!cacheModified) return;
-        try {
+        String jsonStr;
+        synchronized (metadataCache) {
+            if (!cacheModified) return;
             MetadataCacheWrapper wrapper = new MetadataCacheWrapper();
+            wrapper.cacheVersion = METADATA_CACHE_VERSION;
             wrapper.serverKeyBase64 = Base64.getEncoder().encodeToString(serverKey);
-            wrapper.entries = metadataCache;
-            String jsonStr = YesSteveModel.GSON.toJson(wrapper);
-            Files.writeString(METADATA_CACHE_FILE, jsonStr, StandardCharsets.UTF_8);
+            wrapper.entries = new HashMap<>(metadataCache);
+            jsonStr = YesSteveModel.GSON.toJson(wrapper);
             cacheModified = false;
+        }
+        try {
+            Path tmp = METADATA_CACHE_FILE.resolveSibling(METADATA_CACHE_FILE.getFileName().toString() + ".tmp");
+            Files.writeString(tmp, jsonStr, StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, METADATA_CACHE_FILE, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, METADATA_CACHE_FILE, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (Exception e) {
+            synchronized (metadataCache) {
+                cacheModified = true;
+            }
             YesSteveModel.LOGGER.error("[BPM] Failed to save server metadata cache", e);
         }
     }
@@ -2089,7 +2311,5 @@ public final class ServerModelManager {
         }
     }
 }
-
-
 
 

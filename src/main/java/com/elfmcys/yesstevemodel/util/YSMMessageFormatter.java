@@ -6,6 +6,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.Permission;
 import net.minecraft.server.permissions.PermissionLevel;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.entity.Entity;
@@ -49,10 +50,15 @@ public class YSMMessageFormatter {
         if (permissions == PermissionSet.ALL_PERMISSIONS) {
             return true;
         }
+        if (level <= 0) {
+            return true;
+        }
         if (permissions instanceof LevelBasedPermissionSet levelBasedPermissionSet) {
             return levelBasedPermissionSet.level().isEqualOrHigherThan(PermissionLevel.byId(level));
         }
-        return level <= 0;
+        // У операторов PermissionSet может быть объединением (PermissionSetUnion), а не LevelBasedPermissionSet.
+        // Проверяем так же, как ванильные команды.
+        return permissions.hasPermission(new Permission.HasCommandLevel(PermissionLevel.byId(level)));
     }
 
     public static void sendServerMessage(@Nullable CommandSourceStack commandSourceStack, Component component, boolean broadcastToOps) {
