@@ -18,3 +18,6 @@ permissions:
   bpm.command:
     description: Allows using /bpm reload to hot-reload models and config.
     default: op
+  bpm.upload:
+    description: Allows uploading model files to the server from the client (also requires upload.allow-model-upload).
+    default: op

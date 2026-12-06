@@ -9,6 +9,7 @@ network:
 
 upload:
   # Whether clients are allowed to upload .ysm or .zip model files into the server custom model folder
+  # Players also need the permission "bpm.upload" (operators have it by default).
   # Default: true
   allow-model-upload: true
 

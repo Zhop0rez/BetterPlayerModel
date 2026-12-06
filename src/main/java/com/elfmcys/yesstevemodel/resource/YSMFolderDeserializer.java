@@ -102,7 +102,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (Files.exists(target) && Files.isRegularFile(target)) {
                     long size = Files.size(target);
                     validateResourceSize(size, normalizedPath);
-                    data = Files.readAllBytes(target);
+                    data = readBounded(target);
                 }
             } else {
                 data = inMemoryFiles.get(normalizedPath);
@@ -127,7 +127,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return data;
 
         } catch (Exception e) {
-            System.err.println("Warning: Failed to read resource: " + relativePath);
+            com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.warn("[BPM] Failed to read resource {}: {}", relativePath, e.toString());
         }
         return null;
     }
@@ -154,7 +154,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 match = path;
             }
         }
-        return match == null ? null : Files.readAllBytes(match);
+        return match == null ? null : readBounded(match);
     }
 
     public RawYsmModel deserialize() {
@@ -209,6 +209,21 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return null;
         }
         return normalized.toString().replace('\\', '/');
+    }
+
+    /**
+     * Читает файл не больше MAX_RESOURCE_BYTES. Для ZIP (zipfs) размер из Files.size()
+     * берётся из центрального каталога архива и может быть подделан, а
+     * Files.readAllBytes читает фактический поток распаковки целиком (zip-бомба).
+     */
+    private static byte[] readBounded(Path path) throws IOException {
+        try (java.io.InputStream in = Files.newInputStream(path)) {
+            byte[] data = in.readNBytes((int) MAX_RESOURCE_BYTES + 1);
+            if (data.length > MAX_RESOURCE_BYTES) {
+                throw new IOException("Model resource is too large: " + path);
+            }
+            return data;
+        }
     }
 
     private void validateResourceSize(long size, String path) throws IOException {
@@ -987,7 +1002,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     }
                 });
             } catch (IOException e) {
-                System.err.println("Warning: Failed to scan global resources. " + e.getMessage());
+                com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.warn("[BPM] Failed to scan global resources: {}", e.toString());
             }
         }
     }
@@ -1203,7 +1218,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                         pngFiles.add(relativePath);
                     }
                 });
-            } catch (IOException e) { e.printStackTrace(); }
+            } catch (IOException e) { com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.error("[BPM] Unexpected error", e); }
         }
 
         boolean hasMainTexture = false;
@@ -1230,8 +1245,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 JsonObject infoObj = JsonParser.parseString(new String(infoData, StandardCharsets.UTF_8)).getAsJsonObject();
                 parseLegacyMetadata(infoObj, true);
             } catch (Exception e) {
-                System.err.println("Failed to parse info.json");
-                e.printStackTrace();
+                com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.warn("[BPM] Failed to parse info.json", e);
             }
         }
 

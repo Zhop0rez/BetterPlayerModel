@@ -1,6 +1,6 @@
 # PaperBPM (BetterPlayerModel Server-side Plugin)
 
-PaperBPM is a native Paper/Folia Minecraft server plugin that implements the server-side protocol of the Better Player Model (openYSM / YesSteveModel fork) client mod. It acts as a lightweight replacement for running the mod on hybrid servers, eliminating memory leaks, network congestion, and crashes associated with hybrid mod engines.
+PaperBPM is a native Paper Minecraft server plugin (Folia is not supported: the plugin uses the global Bukkit scheduler) that implements the server-side protocol of the Better Player Model (openYSM / YesSteveModel fork) client mod. It acts as a lightweight replacement for running the mod on hybrid servers, eliminating memory leaks, network congestion, and crashes associated with hybrid mod engines.
 
 > Version 1.0.1 is currently a beta release.
 
@@ -10,7 +10,7 @@ PaperBPM is a native Paper/Folia Minecraft server plugin that implements the ser
 - **Zstandard Compression:** Fully-contained Java Zstandard implementation, eliminating native C++ library requirements on the hosting machine.
 - **Model Distribution:** Distributes and caches models to clients in 32 KB chunks with configurable global and per-player bandwidth limits.
 - **Persistence:** Automatically saves and restores player model selections across restarts using the native Bukkit PersistentDataContainer.
-- **Model Upload Support:** Validates and processes client uploads (.ysm and .zip archives) asynchronously with SHA-256 integrity checks.
+- **Model Upload Support:** Validates and processes client uploads (.ysm and .zip archives) asynchronously with SHA-256 integrity checks. Uploading requires the `bpm.upload` permission (operators by default).
 - **Permission Checks:** Optional permission checks (`bpm.model.<model-id>`) before a player can apply a custom model.
 
 ## Installation

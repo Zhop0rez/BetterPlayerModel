@@ -30,20 +30,25 @@ public final class DeflateUtil {
             return new byte[]{};
         }
         final ByteArrayOutputStream stream = new ByteArrayOutputStream();
-        final byte[] buf = new byte[1024];
+        final byte[] buf = new byte[8192];
         final Inflater inflater = new Inflater();
-        inflater.setInput(input, 0, input.length);
-        while (!inflater.finished()) {
-            final int resultLength = inflater.inflate(buf);
-            if (resultLength == 0 && inflater.needsInput()) {
-                throw new DataFormatException("Unexpected end of deflate stream");
+        try {
+            inflater.setInput(input, 0, input.length);
+            while (!inflater.finished()) {
+                final int resultLength = inflater.inflate(buf);
+                // needsDictionary(): поток с preset-словарём, который мы не задаём —
+                // без этой проверки inflate() вечно возвращал бы 0.
+                if (resultLength == 0 && (inflater.needsInput() || inflater.needsDictionary())) {
+                    throw new DataFormatException("Unexpected end of deflate stream");
+                }
+                if ((long) stream.size() + (long) resultLength > MAX_DECOMPRESSED_BYTES) {
+                    throw new DataFormatException("Deflate output exceeds limit");
+                }
+                stream.write(buf, 0, resultLength);
             }
-            if ((long) stream.size() + (long) resultLength > MAX_DECOMPRESSED_BYTES) {
-                throw new DataFormatException("Deflate output exceeds limit");
-            }
-            stream.write(buf, 0, resultLength);
+        } finally {
+            inflater.end();
         }
-        inflater.end();
         return stream.toByteArray();
     }
 }

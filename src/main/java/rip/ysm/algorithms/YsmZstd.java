@@ -51,7 +51,47 @@ public class YsmZstd {
         if (!false) {
             throw new UnsatisfiedLinkError("YSM native library is not loaded");
         }
+        requireKnownSafeFrameSize(rawData, offset, length);
         return requireDecompressedLimit(YSMNative.ysmZstdDecompress(copyInput(rawData, offset, length)));
+    }
+
+    /**
+     * Нативный декомпрессор выделяет буфер сам, поэтому лимит проверяется ДО вызова по заголовку кадра.
+     * Кадры без размера в заголовке идут в Java/zstd-jni путь, где вывод ограничивается по ходу распаковки.
+     */
+    private static void requireKnownSafeFrameSize(byte[] data, int offset, int length) {
+        long size = frameContentSize(data, offset, length);
+        if (size < 0 || size > MAX_DECOMPRESSED_BYTES) {
+            throw new IllegalArgumentException("Unknown or too large ZSTD frame size for native decoder: " + size);
+        }
+    }
+
+    private static long frameContentSize(byte[] data, int base, int length) {
+        if (data == null || length < 6 || base < 0 || base + length > data.length || readIntLE(data, base) != ZSTD_MAGIC) {
+            return -1;
+        }
+        int fhd = data[base + 4] & 0xFF;
+        boolean singleSegment = (fhd & 0x20) != 0;
+        int dictBits = fhd & 0x03;
+        int fcsBits = fhd >>> 6;
+        int dictIdSize = dictBits == 0 ? 0 : dictBits == 1 ? 1 : dictBits == 2 ? 2 : 4;
+        int fcsSize = fcsBits == 0 ? (singleSegment ? 1 : 0) : fcsBits == 1 ? 2 : fcsBits == 2 ? 4 : 8;
+        if (fcsSize == 0) {
+            return -1;
+        }
+        int pos = base + 5 + (singleSegment ? 0 : 1) + dictIdSize;
+        if (pos + fcsSize > base + length) {
+            return -1;
+        }
+        return switch (fcsSize) {
+            case 1 -> data[pos] & 0xFFL;
+            case 2 -> ((data[pos] & 0xFFL) | ((data[pos + 1] & 0xFFL) << 8)) + 256L;
+            case 4 -> readIntLE(data, pos) & 0xFFFF_FFFFL;
+            default -> {
+                long value = readLongLE(data, pos);
+                yield value < 0 ? Long.MAX_VALUE : value;
+            }
+        };
     }
 
     private static byte[] compressWithYsmNative(byte[] rawData, int offset, int length, int level) {
@@ -108,6 +148,7 @@ public class YsmZstd {
         if (!false) {
             throw new UnsatisfiedLinkError("YSM native library is not loaded");
         }
+        requireKnownSafeFrameSize(zstdData, 0, zstdData.length);
         return requireDecompressedLimit(YSMNative.zstdDecompress(zstdData));
     }
 

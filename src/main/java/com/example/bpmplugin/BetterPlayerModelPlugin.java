@@ -46,6 +46,9 @@ public final class BetterPlayerModelPlugin extends JavaPlugin implements PluginM
 
     @Override
     public void onDisable() {
+        if (sessionManager != null) {
+            sessionManager.shutdown();
+        }
         getServer().getMessenger().unregisterIncomingPluginChannel(this, CHANNEL);
         getServer().getMessenger().unregisterOutgoingPluginChannel(this, CHANNEL);
         getLogger().info("BetterPlayerModel Plugin disabled.");

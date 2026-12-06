@@ -48,19 +48,73 @@ public class YsmSessionManager {
         public java.util.Queue<PendingTransfer> transferQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
         public PendingTransfer currentTransfer = null;
         public long tokens = 0;
+        // Netty-канал игрока (io.netty.channel.Channel) для проверки isWritable; ищется рефлексией, см. playerChannel.
+        public Object channel;
         // The Paper bridge has no client-side "models are ready" acknowledgement.
         // Use a generation to keep bounded compatibility resyncs from overlapping.
         public long modelStateResyncGeneration = 0;
         public boolean resyncAfterTransfers = false;
+        // Защита пакетов 04: один ответ на каждый отправленный каталог 03, без повторной отправки тех же моделей.
+        public int pendingCatalogReplies = 0;
+        public final Set<UUID> sentModelHashes = new HashSet<>();
+        public long handshakeStartedMs = 0;
+        // Лимиты частоты для ретранслируемых пакетов (token bucket).
+        public final RateBucket expressionBucket = new RateBucket(60, 120);
+        public final RateBucket animationBucket = new RateBucket(10, 20);
+        public final RateBucket switchBucket = new RateBucket(5, 10);
+        public final RateBucket feedbackBucket = new RateBucket(60, 120);
+        // Последние отправленные значения для дельта-синхронизации S2CSyncPlayerStatePacket (ID 21).
+        public int lastFlying = -1;
+        public int lastLevel = Integer.MIN_VALUE;
+        public int lastFood = Integer.MIN_VALUE;
+        public int lastHealth = Integer.MIN_VALUE;
+        public int lastMaxHealth = Integer.MIN_VALUE;
+        public int lastShield = -1;
+        // Статистика DAMAGE_BLOCKED_BY_SHIELD на прошлом проходе: рост = игрок заблокировал удар.
+        public int lastBlockedStat = -1;
+        // Ввод движения (байт -127..127, как в пакете): strafe = query.xxa, forward = query.zza.
+        public int lastStrafe = Integer.MIN_VALUE;
+        // Последнее отправленное клиенту право на загрузку (S2CVersionCheckPacket): -1 = ещё не отправляли.
+        public int lastUploadAllowed = -1;
+        public int lastForward = Integer.MIN_VALUE;
+        // Эффекты: сетевой id эффекта -> amplifier+1 (как в PlayerStateSynchronizer мода).
+        public Map<Integer, Integer> lastEffects = null;
+        // Molang-переменные из C2SCompleteFeedbackPacket (ID 15) для полной синхронизации новым наблюдателям.
+        public int molangHashId = 0;
+        public final java.util.LinkedHashMap<String, Float> molangVars = new java.util.LinkedHashMap<>();
+    }
+
+    /** Простой token bucket; вызывается только из главного потока сервера. */
+    public static final class RateBucket {
+        private final double perSecond;
+        private final double burst;
+        private double tokens;
+        private long lastNanos = System.nanoTime();
+
+        RateBucket(double perSecond, double burst) {
+            this.perSecond = perSecond;
+            this.burst = burst;
+            this.tokens = burst;
+        }
+
+        boolean tryAcquire() {
+            long now = System.nanoTime();
+            tokens = Math.min(burst, tokens + (now - lastNanos) / 1_000_000_000.0D * perSecond);
+            lastNanos = now;
+            if (tokens < 1.0D) {
+                return false;
+            }
+            tokens -= 1.0D;
+            return true;
+        }
     }
 
     class PendingTransfer {
         public ServerModel sm;
-        public byte[] encryptedPayload;
+        public byte[] encryptedPayload; // берётся из sm.encryptedPayload, когда он готов
         public int offset;
-        public PendingTransfer(ServerModel sm, byte[] encryptedPayload) {
+        public PendingTransfer(ServerModel sm) {
             this.sm = sm;
-            this.encryptedPayload = encryptedPayload;
             this.offset = 0;
         }
     }
@@ -90,6 +144,17 @@ public class YsmSessionManager {
         public List<String> textureIds = List.of();
         public List<String> extraAnimationIds = List.of();
         public Map<String, List<String>> classifiedAnimationIds = Map.of();
+        /**
+         * Зашифрованный пакет модели (encryptServerCache не зависит от игрока), считается один раз
+         * в фоновом потоке. Раньше zstd+шифрование выполнялись на главном потоке на каждый запрос 04.
+         */
+        public volatile byte[] encryptedPayload;
+        public volatile boolean payloadFailed;
+        public final java.util.concurrent.atomic.AtomicBoolean payloadPreparing = new java.util.concurrent.atomic.AtomicBoolean();
+
+        public UUID hashKey() {
+            return new UUID(hash1, hash2);
+        }
     }
 
     private enum UploadImportKind {
@@ -113,9 +178,42 @@ public class YsmSessionManager {
     private final org.bukkit.NamespacedKey TEXTURE_KEY;
 
     private long globalTokens = 0;
+    // Запас токенов не больше двух тиков: после простоя в канал не уходит сразу секунда данных.
+    private static final int BANDWIDTH_BURST_TICKS = 2;
+    private int stateSyncTick = 0;
+
+    // Флаги S2CSyncPlayerStatePacket (см. мод: network/message/S2CSyncPlayerStatePacket).
+    private static final int STATE_FULL_SYNC = 1;
+    private static final int STATE_FLYING = 2;
+    private static final int STATE_EFFECTS = 4;
+    private static final int STATE_XP_LEVEL = 8;
+    private static final int STATE_FOOD = 16;
+    private static final int STATE_HEALTH = 32;
+    private static final int STATE_MAX_HEALTH = 64;
+    private static final int STATE_STRAFE_INPUT = 128;
+    private static final int STATE_FORWARD_INPUT = 512;
+    private static final int STATE_SHIELD_COOLDOWN = 1024;
+    private static final int STATE_MOLANG_VARS = 4096;
+    private static final int STATE_SYNC_INTERVAL_TICKS = 5;
+    private static final int MAX_FEEDBACK_ENTRIES = 128;
+    private static final int MAX_FEEDBACK_KEY_BYTES = 256;
+    private static final int MAX_STORED_MOLANG_VARS = 1024;
     private long globalBytesPerTick;
     private long playerBytesPerTick;
     private final Semaphore modelProcessingPermits;
+    private final java.util.concurrent.atomic.AtomicBoolean reloading = new java.util.concurrent.atomic.AtomicBoolean();
+    // Модели, загруженные игроками во время /bpm reload: скан мог их не увидеть, при подмене каталога они сохраняются.
+    private final Set<String> modelsAddedDuringReload = new HashSet<>();
+    private final java.util.concurrent.atomic.AtomicLong processingBytes = new java.util.concurrent.atomic.AtomicLong();
+    private static final long MAX_MODEL_FILE_BYTES = 512L * 1024L * 1024L;
+    // Отдельный ограниченный пул для подготовки пакетов моделей (общий async-пул Bukkit не ограничен по потокам).
+    private final java.util.concurrent.ExecutorService payloadExecutor = java.util.concurrent.Executors.newFixedThreadPool(
+            Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() - 1)), runnable -> {
+                Thread thread = new Thread(runnable, "PaperBPM payload worker");
+                thread.setDaemon(true);
+                thread.setPriority(Thread.NORM_PRIORITY - 1);
+                return thread;
+            });
 
     public YsmSessionManager(BetterPlayerModelPlugin plugin) {
         this.plugin = plugin;
@@ -153,12 +251,17 @@ public class YsmSessionManager {
         long playerMbps = plugin.getConfig().getLong("network.player-bandwidth-limit", 5);
         this.globalBytesPerTick = (globalMbps * 1000000L) / 8L / 20L;
         this.playerBytesPerTick = (playerMbps * 1000000L) / 8L / 20L;
-        this.modelProcessingPermits = new Semaphore(Math.max(2, Runtime.getRuntime().availableProcessors() - 1));
+        // Не больше одного импорта на ГБ -Xmx: компиляция держит в памяти несколько копий модели.
+        long gib = Math.max(1L, Runtime.getRuntime().maxMemory() / (1024L * 1024L * 1024L));
+        int cpuPermits = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+        this.modelProcessingPermits = new Semaphore((int) Math.max(1L, Math.min(cpuPermits, gib)));
 
         loadModelsFromDisk();
 
         // Bukkit player and networking APIs must stay on the server thread.
         plugin.getServer().getScheduler().runTaskTimer(plugin, this::processNetworkQueues, 1L, 1L);
+        effectIdsAvailable(); // разрешаем id эффектов сразу, чтобы результат был виден в логе запуска
+        movementInputAvailable();
     }
 
     private static byte[] createClientKey() {
@@ -169,6 +272,36 @@ public class YsmSessionManager {
 
     private void loadModelsFromDisk() {
         serverModels.putAll(buildModelCatalog());
+        warmPayloads(serverModels.values());
+    }
+
+    /** Готовит зашифрованные пакеты моделей в фоне, чтобы первый запрос 04 не ждал. */
+    private void warmPayloads(java.util.Collection<ServerModel> models) {
+        for (ServerModel model : List.copyOf(models)) {
+            ensurePayloadAsync(model);
+        }
+    }
+
+    private void ensurePayloadAsync(ServerModel sm) {
+        if (sm.encryptedPayload != null || sm.payloadFailed || !sm.payloadPreparing.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            payloadExecutor.execute(() -> {
+                try {
+                    sm.encryptedPayload = prepareEncryptedPayload(sm);
+                } catch (Throwable t) {
+                    sm.payloadFailed = true;
+                    plugin.getLogger().log(java.util.logging.Level.WARNING, "Could not prepare model " + sm.modelId + " for sending", t);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            sm.payloadPreparing.set(false);
+        }
+    }
+
+    public void shutdown() {
+        payloadExecutor.shutdownNow();
     }
 
     /**
@@ -191,11 +324,33 @@ public class YsmSessionManager {
                 }).sorted(Comparator.comparing(p -> modelsPath.relativize(p).toString(), String.CASE_INSENSITIVE_ORDER))
                         .toArray(java.nio.file.Path[]::new);
                 for (java.nio.file.Path path : modelPaths) {
+                    try {
+                        loadCatalogEntry(modelsPath, path, result);
+                    } catch (Throwable t) {
+                        // Один битый/огромный файл больше не обрывает скан всего каталога.
+                        plugin.getLogger().warning("Skipping model " + path.getFileName() + ": " + t);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            plugin.getLogger().severe("Failed to load models: " + e.getMessage());
+        }
+        return result;
+    }
+
+    private void loadCatalogEntry(java.nio.file.Path modelsPath, java.nio.file.Path path, Map<String, ServerModel> result) throws Exception {
+        {
+            {
+                {
                     // A ZIP may be replaced by its compiled .ysm form while this
                     // snapshot is being processed.  Do not let that stale entry abort
                     // the complete catalog scan.
                     if (!java.nio.file.Files.isRegularFile(path)) {
-                        continue;
+                        return;
+                    }
+                    if (java.nio.file.Files.size(path) > MAX_MODEL_FILE_BYTES) {
+                        plugin.getLogger().warning("Skipping model larger than " + (MAX_MODEL_FILE_BYTES >> 20) + " MiB: " + path.getFileName());
+                        return;
                     }
                     byte[] data = java.nio.file.Files.readAllBytes(path);
 
@@ -203,11 +358,16 @@ public class YsmSessionManager {
                     String modelId = normalizeUploadedModelId(relativePath);
                     if (modelId == null) {
                         plugin.getLogger().warning("Skipping model with invalid id: " + relativePath);
-                        continue;
+                        return;
                     }
                     if (isReservedModelId(modelId)) {
                         plugin.getLogger().warning("Skipping model with reserved id 'default' (the client bundles its own): " + relativePath);
-                        continue;
+                        return;
+                    }
+                    if (result.containsKey(modelId)) {
+                        // .ysm/.zip пара с одним ID: раньше ZIP компилировался поверх уже загруженного .ysm и удалялся.
+                        plugin.getLogger().warning("Ignoring duplicate model ID: " + modelId + " (" + relativePath + ")");
+                        return;
                     }
 
                     try {
@@ -221,6 +381,10 @@ public class YsmSessionManager {
                             // Save as .ysm if it was a zip or legacy model
                             java.nio.file.Path sourcePath = path;
                             path = resolveModelOutput(modelId);
+                            if (java.nio.file.Files.exists(path) && !java.nio.file.Files.isSameFile(path, sourcePath)) {
+                                plugin.getLogger().warning("Not overwriting existing " + path.getFileName() + " with compiled " + sourcePath.getFileName() + "; remove one of them.");
+                                return;
+                            }
                             // FIX: write to disk FIRST, then compute hash — so disk and memory are always consistent
                             writeAtomically(path, data);
                             if (importKindFromFileName(sourcePath.getFileName().toString()) == UploadImportKind.ZIP) {
@@ -230,25 +394,15 @@ public class YsmSessionManager {
                         }
                     } catch (Exception e) {
                         plugin.getLogger().warning("Failed to compile model " + modelId + " from disk: " + e.getMessage());
-                        continue;
+                        return;
                     }
 
                     ServerModel sm = createServerModel(modelId, data);
-                    if (result.containsKey(sm.modelId)) {
-                        // .ysm/.zip pairs and case/Unicode aliases can resolve to the
-                        // same wire ID.  Publish one deterministic entry only; do not
-                        // let map insertion order create duplicate selector cards.
-                        plugin.getLogger().warning("Ignoring duplicate model ID: " + sm.modelId + " (" + relativePath + ")");
-                        continue;
-                    }
                     result.put(sm.modelId, sm);
                     plugin.getLogger().info("Loaded model from disk: " + sm.modelId);
                 }
             }
-        } catch (Exception e) {
-            plugin.getLogger().severe("Failed to load models: " + e.getMessage());
         }
-        return result;
     }
 
     /**
@@ -264,6 +418,15 @@ public class YsmSessionManager {
      *                   summary is also printed to the console (STDOUT)
      */
     public void reload(java.util.function.Consumer<String> onComplete) {
+        if (!reloading.compareAndSet(false, true)) {
+            String busy = "Reload is already running.";
+            plugin.getLogger().info(busy);
+            if (onComplete != null) {
+                onComplete.accept(busy);
+            }
+            return;
+        }
+        modelsAddedDuringReload.clear();
         // Re-read config.yml and recompute the throttling budgets (cheap, main thread).
         try {
             plugin.reloadConfig();
@@ -282,15 +445,27 @@ public class YsmSessionManager {
                 fresh = buildModelCatalog();
             } catch (Throwable t) {
                 plugin.getLogger().severe("Reload failed while scanning models: " + t.getMessage());
+                reloading.set(false);
                 return;
             }
 
             // Cheap part back on the server thread: swap the catalog and resync players.
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 int previous = serverModels.size();
-                serverModels.clear();
+                // Модели, загруженные игроками во время скана, сохраняем.
+                for (String addedId : modelsAddedDuringReload) {
+                    ServerModel added = serverModels.get(addedId);
+                    if (added != null && !fresh.containsKey(addedId)) {
+                        fresh.put(addedId, added);
+                    }
+                }
+                modelsAddedDuringReload.clear();
+                // Подмена без пустого окна: каталог никогда не виден пустым.
+                serverModels.keySet().retainAll(fresh.keySet());
                 serverModels.putAll(fresh);
                 int loaded = serverModels.size();
+                reloading.set(false);
+                warmPayloads(fresh.values());
 
                 int resynced = 0;
                 for (Player player : plugin.getServer().getOnlinePlayers()) {
@@ -380,11 +555,14 @@ public class YsmSessionManager {
         sm.hash1 = hashes[0];
         sm.hash2 = hashes[1];
         sm.data = data;
-        populateAnimationMetadata(sm);
+        if (!populateAnimationMetadata(sm)) {
+            // Модель, которую сервер не может разобрать, сломает клиентов: не публикуем её.
+            throw new Exception("Model data could not be parsed");
+        }
         return sm;
     }
 
-    private void populateAnimationMetadata(ServerModel model) {
+    private boolean populateAnimationMetadata(ServerModel model) {
         byte[] serialized = model.data;
         if (serialized.length >= 4 && serialized[0] == 'Y' && serialized[1] == 'S' && serialized[2] == 'M' && serialized[3] == 'M') {
             serialized = Arrays.copyOfRange(serialized, 4, serialized.length);
@@ -405,8 +583,10 @@ public class YsmSessionManager {
                 }
             }
             model.classifiedAnimationIds = Map.copyOf(classifiedAnimations);
+            return true;
         } catch (Exception e) {
-            plugin.getLogger().warning("Could not read animation metadata for " + model.modelId + ": " + e.getMessage());
+            plugin.getLogger().warning("Could not read model data for " + model.modelId + ": " + e.getMessage());
+            return false;
         }
     }
 
@@ -446,13 +626,21 @@ public class YsmSessionManager {
             
             writeString(buf, "2.6.0");
             writeString(buf, "open_ysm:v1");
-            buf.writeBoolean(plugin.getConfig().getBoolean("upload.allow-model-upload", true));
+            boolean allowed = canUpload(player);
+            buf.writeBoolean(allowed);
+            PlayerSyncState state = sessions.get(player.getUniqueId());
+            if (state != null) state.lastUploadAllowed = allowed ? 1 : 0;
             
             sendRaw(player, buf);
-            plugin.getLogger().info("Sent Version Check to " + player.getName());
+            plugin.getLogger().fine("Sent Version Check to " + player.getName());
         } finally {
             buf.release();
         }
+    }
+
+    /** Загрузка разрешена в конфиге и у игрока есть право bpm.upload (по умолчанию - операторы). */
+    private boolean canUpload(Player player) {
+        return plugin.getConfig().getBoolean("upload.allow-model-upload", true) && player.hasPermission("bpm.upload");
     }
 
     private void writeString(ByteBuf buf, String str) {
@@ -528,7 +716,13 @@ public class YsmSessionManager {
         try {
             if (discriminator == 52) { // C2SVersionCheckPacket
                 String clientVersion = readString(buf);
-                plugin.getLogger().info("Received Version Check from " + player.getName() + ": " + clientVersion + ". Initiating Crypto Handshake.");
+                // Повторный 52 больше не сбрасывает сессию (раньше любой клиент мог перезапускать handshake
+                // и заново получать весь каталог). Разрешён только первый раз или если handshake завис >10 с.
+                boolean stuck = state.step == 1 && System.currentTimeMillis() - state.handshakeStartedMs > 10_000L;
+                if (state.step != 0 && !stuck) {
+                    return;
+                }
+                plugin.getLogger().fine("Received Version Check from " + player.getName() + ": " + clientVersion + ". Initiating Crypto Handshake.");
                 initiateHandshake(player, state);
             } else if (discriminator == 2) { // C2SModelSyncPayload (Crypto Handshake Pong)
                 byte[] payload = new byte[buf.readableBytes()];
@@ -537,11 +731,21 @@ public class YsmSessionManager {
             } else if (state.step < 2) {
                 return;
             } else if (discriminator == 5) { // C2SRequestSwitchModelPacket
-                handleModelSwitch(player, state, buf);
+                if (state.switchBucket.tryAcquire()) {
+                    handleModelSwitch(player, state, buf);
+                }
             } else if (discriminator == 7) { // C2SPlayAnimationPacket
-                handlePlayAnimation(player, state, buf);
+                if (state.animationBucket.tryAcquire()) {
+                    handlePlayAnimation(player, state, buf);
+                }
             } else if (discriminator == 18) { // C2SSyncAnimationExpressionPacket
-                handleAnimationExpression(player, buf);
+                if (state.expressionBucket.tryAcquire()) {
+                    handleAnimationExpression(player, buf);
+                }
+            } else if (discriminator == 15) { // C2SCompleteFeedbackPacket
+                if (state.feedbackBucket.tryAcquire()) {
+                    handleFeedback(player, state, buf);
+                }
             } else if (discriminator == 23) { // C2SSwingArmPacket
                 handleSwingArm(player, buf);
             } else if (discriminator == 70) { // C2SModelUploadStartPacket
@@ -623,16 +827,28 @@ public class YsmSessionManager {
         if (model == null || model.textureIds.isEmpty()) {
             return null;
         }
+        // Та же логика, что ServerModelManager.resolveTextureOrDefault в моде: id текстур в
+        // каталоге хранятся с ".png", поэтому ищем и точное имя, и без расширения, и с ним.
+        String requested = findTextureId(model.textureIds, requestedTexture);
+        if (requested != null) return requested;
 
-        String normalizedRequested = normalizeTextureId(requestedTexture);
-        if (normalizedRequested != null && model.textureIds.contains(normalizedRequested)) {
-            return normalizedRequested;
-        }
-        String defaultTexture = normalizeTextureId(model.defaultTexture);
-        if (defaultTexture != null && model.textureIds.contains(defaultTexture)) {
-            return defaultTexture;
-        }
+        String modelDefault = findTextureId(model.textureIds, model.defaultTexture);
+        if (modelDefault != null) return modelDefault;
+
+        // В старых YSM arrow.png часто идёт раньше настоящего скина, а default не указан:
+        // раньше плагин выдавал игроку текстуру стрелы (например rezero_rem -> arrow.png).
+        String conventionalTexture = findTextureId(model.textureIds, "texture");
+        if (conventionalTexture != null) return conventionalTexture;
         return model.textureIds.get(0);
+    }
+
+    private String findTextureId(List<String> textures, String requestedTexture) {
+        if (requestedTexture == null) return null;
+        if (textures.contains(requestedTexture)) return requestedTexture;
+        String normalized = normalizeTextureId(requestedTexture);
+        if (normalized != null && textures.contains(normalized)) return normalized;
+        if (normalized != null && textures.contains(normalized + ".png")) return normalized + ".png";
+        return null;
     }
 
     private String normalizeTextureId(String textureId) {
@@ -729,7 +945,7 @@ public class YsmSessionManager {
             sendUploadStartResult(player, 0L, (byte) 6, maxTotalBytes, "Model import disabled.");
             return;
         }
-        if (state.step < 2) {
+        if (state.step < 2 || !player.hasPermission("bpm.upload")) {
             sendUploadStartResult(player, 0L, (byte) 3, maxTotalBytes, "No import permission.");
             return;
         }
@@ -817,32 +1033,42 @@ public class YsmSessionManager {
             sendUploadResult(player, uploadId, (byte) 5, "", 0L, 0L, "Incomplete upload.");
             return;
         }
-        try {
-            if (!sha256Hex(session.fileData).equals(session.sha256)) {
-                sendUploadResult(player, uploadId, (byte) 1, "", 0L, 0L, "SHA-256 verification failed.");
-                return;
-            }
-        } catch (Exception e) {
-            sendUploadResult(player, uploadId, (byte) 1, "", 0L, 0L, "Could not verify the uploaded file.");
-            return;
-        }
 
-        if (!processingModelIds.add(session.modelId)) {
+        if (serverModels.containsKey(session.modelId) || !processingModelIds.add(session.modelId)) {
             sendUploadResult(player, uploadId, (byte) 1, "", 0L, 0L, "Model ID already exists.");
             return;
         }
+        // Бюджет памяти на одновременную обработку: компиляция держит несколько копий файла.
+        long budget = Math.max(getUploadMaxBytes(), Runtime.getRuntime().maxMemory() / 4L);
+        if (processingBytes.addAndGet(session.totalBytes * 4L) > budget) {
+            processingBytes.addAndGet(-session.totalBytes * 4L);
+            processingModelIds.remove(session.modelId);
+            sendUploadResult(player, uploadId, (byte) 8, "", 0L, 0L, "Server is processing too many model imports.");
+            return;
+        }
         if (!modelProcessingPermits.tryAcquire()) {
+            processingBytes.addAndGet(-session.totalBytes * 4L);
             processingModelIds.remove(session.modelId);
             sendUploadResult(player, uploadId, (byte) 8, "", 0L, 0L, "Server is processing too many model imports.");
             return;
         }
 
-        plugin.getLogger().info("Completed model upload from " + player.getName() + " for model " + session.modelId + ". Compiling asynchronously...");
+        plugin.getLogger().info("Completed model upload from " + player.getName() + " for model " + session.modelId + ". Verifying and compiling asynchronously...");
+        // SHA-256 и компиляция - в фоне: на главном потоке хэш 128+ МБ останавливал тик сервера.
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> processUploadedModel(player, session));
     }
 
     private void processUploadedModel(Player player, UploadSession session) {
         try {
+            try {
+                if (!sha256Hex(session.fileData).equals(session.sha256)) {
+                    completeUploadProcessing(player, session, null, (byte) 1, "SHA-256 verification failed.");
+                    return;
+                }
+            } catch (Exception e) {
+                completeUploadProcessing(player, session, null, (byte) 1, "Could not verify the uploaded file.");
+                return;
+            }
             byte[] data = session.fileData;
             byte[] compiled = compileModelToYsm(data, session.modelId);
             if (compiled != null) {
@@ -855,35 +1081,48 @@ public class YsmSessionManager {
             }
 
             ServerModel model = createServerModel(session.modelId, data);
-            writeAtomically(resolveModelOutput(session.modelId), model.data);
-            completeUploadProcessing(player, session, model, null);
-        } catch (Exception e) {
-            plugin.getLogger().warning("Failed to process uploaded model " + session.modelId + ": " + e.getMessage());
-            completeUploadProcessing(player, session, null, "The uploaded model could not be processed.");
+            java.nio.file.Path output = resolveModelOutput(session.modelId);
+            if (java.nio.file.Files.exists(output)) {
+                completeUploadProcessing(player, session, null, (byte) 1, "Model ID already exists.");
+                return;
+            }
+            writeAtomically(output, model.data);
+            model.encryptedPayload = prepareEncryptedPayload(model);
+            completeUploadProcessing(player, session, model, (byte) 0, null);
+        } catch (Throwable e) {
+            plugin.getLogger().warning("Failed to process uploaded model " + session.modelId + ": " + e);
+            completeUploadProcessing(player, session, null, (byte) 2, "The uploaded model could not be processed.");
         }
     }
 
-    private void completeUploadProcessing(Player player, UploadSession session, ServerModel model, String errorMessage) {
+    private void completeUploadProcessing(Player player, UploadSession session, ServerModel model, byte status, String errorMessage) {
+        session.fileData = null;
+        Runnable release = () -> {
+            processingModelIds.remove(session.modelId);
+            processingBytes.addAndGet(-session.totalBytes * 4L);
+            modelProcessingPermits.release();
+        };
         try {
             plugin.getServer().getScheduler().runTask(plugin, () -> {
                 try {
                     if (model != null) {
                         serverModels.put(model.modelId, model);
+                        if (reloading.get()) {
+                            modelsAddedDuringReload.add(model.modelId);
+                        }
                         broadcastPartialCatalog(model);
                         if (player.isOnline()) {
                             sendUploadResult(player, session.uploadId, (byte) 0, model.modelId, model.hash1, model.hash2, "");
                         }
                     } else if (player.isOnline()) {
-                        sendUploadResult(player, session.uploadId, (byte) 2, "", 0L, 0L, errorMessage);
+                        sendUploadResult(player, session.uploadId, status, "", 0L, 0L, errorMessage);
                     }
                 } finally {
-                    processingModelIds.remove(session.modelId);
-                    modelProcessingPermits.release();
+                    release.run();
                 }
             });
         } catch (IllegalStateException ignored) {
-            processingModelIds.remove(session.modelId);
-            modelProcessingPermits.release();
+            release.run();
         }
     }
 
@@ -951,7 +1190,8 @@ public class YsmSessionManager {
 
     private int getUploadChunksPerTick() {
         int configured = plugin.getConfig().getInt("upload.model-upload-chunks-per-tick", 4);
-        return Math.max(1, configured);
+        // Тот же предел, что и в моде (1..32): клиент шлёт столько чанков за тик.
+        return Math.max(1, Math.min(32, configured));
     }
 
     private int getMaxActiveUploadBytes() {
@@ -1129,7 +1369,7 @@ public class YsmSessionManager {
                 if (buf.getRawBuf().readByte() != 0x02) return;
             }
 
-            plugin.getLogger().info("Received Packet 02 (Pong) from " + player.getName() + ". Sending Catalog (Packet 03)...");
+            plugin.getLogger().fine("Received Packet 02 (Pong) from " + player.getName() + ". Sending Catalog (Packet 03)...");
             
             state.step = 2;
             sendPacket03(player, state);
@@ -1167,21 +1407,51 @@ public class YsmSessionManager {
                 if (packetId != 0x04) {
                     return;
                 }
+                // Один 04 на каждый отправленный каталог 03; лишние (спам) игнорируются.
+                if (state.pendingCatalogReplies <= 0) {
+                    return;
+                }
+                state.pendingCatalogReplies--;
 
                 int numRequests = buf.readVarInt();
+                if (numRequests < 0 || numRequests > serverModels.size()) {
+                    plugin.getLogger().warning(player.getName() + " requested " + numRequests + " models, but the catalog has " + serverModels.size() + ". Ignoring.");
+                    return;
+                }
+                // Поиск по хэшу через индекс (раньше - перебор всего каталога на каждый запрошенный хэш).
+                Map<UUID, ServerModel> byHash = new java.util.HashMap<>(serverModels.size() * 2);
+                for (ServerModel sm : serverModels.values()) {
+                    byHash.put(sm.hashKey(), sm);
+                }
+                Set<UUID> queued = new HashSet<>();
+                if (state.currentTransfer != null) {
+                    queued.add(state.currentTransfer.sm.hashKey());
+                }
+                for (PendingTransfer pending : state.transferQueue) {
+                    queued.add(pending.sm.hashKey());
+                }
                 java.util.List<ServerModel> requested = new java.util.ArrayList<>();
+                // Одинаковые файлы под разными ID дают один хэш в каталоге несколько раз. Клиенты до 1.1.6
+                // запрашивают такой хэш столько же раз и ждут столько же передач (как отдавал 1.0.3),
+                // поэтому повтор внутри ОДНОГО запроса отдаём; между запросами повтор по-прежнему отсекается.
+                Set<UUID> queuedNow = new HashSet<>();
                 for (int i = 0; i < numRequests; i++) {
                     long h1 = readVarLong(buf.getRawBuf());
                     long h2 = readVarLong(buf.getRawBuf());
-                    for (ServerModel sm : serverModels.values()) {
-                        if (sm.hash1 == h1 && sm.hash2 == h2) {
-                            requested.add(sm);
-                            break;
-                        }
+                    UUID key = new UUID(h1, h2);
+                    ServerModel sm = byHash.get(key);
+                    if (sm == null) {
+                        continue;
                     }
+                    if (!queuedNow.contains(key) && (state.sentModelHashes.contains(key) || !queued.add(key))) {
+                        continue;
+                    }
+                    queuedNow.add(key);
+                    state.sentModelHashes.add(key);
+                    requested.add(sm);
                 }
                 state.step = 3;
-                plugin.getLogger().info("" + player.getName() + " requested " + requested.size() + " models.");
+                plugin.getLogger().fine(player.getName() + " requested " + requested.size() + " models.");
                 sendPacket05(player, state, requested);
                 state.resyncAfterTransfers = !requested.isEmpty();
                 broadcastModelChange(player, state.modelId, state.textureId, player);
@@ -1207,9 +1477,10 @@ public class YsmSessionManager {
             state.step = 1;
             state.key1 = result.nextKey();
             state.lastActiveMs = System.currentTimeMillis();
+            state.handshakeStartedMs = state.lastActiveMs;
 
             sendEncrypted(player, result.data());
-            plugin.getLogger().info("Sent Handshake Packet 01 to " + player.getName());
+            plugin.getLogger().fine("Sent Handshake Packet 01 to " + player.getName());
         }
     }
 
@@ -1363,6 +1634,8 @@ public class YsmSessionManager {
             outBuf.writeVarInt(0); // 0 deleted models
 
             YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(outBuf.toArray(), state.clientNextKey, false);
+            state.sentModelHashes.clear();
+            state.pendingCatalogReplies++;
             sendEncrypted(player, result.data());
         }
     }
@@ -1398,57 +1671,74 @@ public class YsmSessionManager {
                     ysmOut.writeVarInt(0); // 0 deleted models
                     
                     YsmCrypt.EncryptedPacket result = YsmCrypt.encrypt(ysmOut.toArray(), receiverState.clientNextKey, false);
+                    receiverState.sentModelHashes.remove(sm.hashKey());
+                    receiverState.pendingCatalogReplies++;
                     sendEncrypted(receiver, result.data());
                 }
             } catch (Exception e) {
-                e.printStackTrace();
+                plugin.getLogger().log(java.util.logging.Level.WARNING, "Failed to send partial catalog to " + receiver.getName(), e);
             }
         }
     }
 
-    private void sendPacket05(Player player, PlayerSyncState state, java.util.List<ServerModel> requested) throws Exception {
+    private void sendPacket05(Player player, PlayerSyncState state, java.util.List<ServerModel> requested) {
         for (ServerModel sm : requested) {
-            byte[] payloadData = sm.data;
-            try {
-                if (sm.data.length >= 4 && sm.data[0] == 'Y' && sm.data[1] == 'S' && sm.data[2] == 'M' && sm.data[3] == 'M') {
-                    payloadData = new byte[sm.data.length - 4];
-                    System.arraycopy(sm.data, 4, payloadData, 0, payloadData.length);
-                } else {
-                    // Fallback for legacy encrypted models that weren't compiled for some reason
-                    byte[] decompressed = rip.ysm.security.YsmCrypt.decryptYsmFile(sm.data);
-                    try (com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer deserializer = new com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer(decompressed, 32)) {
-                        com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel rawModel = deserializer.deserializeKeepOpen();
-                        deserializer.parseYSMFooter(rawModel);
-                        try (rip.ysm.security.YSMByteBuf serialized = com.elfmcys.yesstevemodel.resource.YSMBinarySerializer.serialize(rawModel, 32, true)) {
-                            io.netty.buffer.ByteBuf raw = serialized.getRawBuf();
-                            if (raw.hasArray()) {
-                                int off = raw.arrayOffset() + raw.readerIndex();
-                                int len = raw.readableBytes();
-                                byte[] subArr = new byte[len];
-                                System.arraycopy(raw.array(), off, subArr, 0, len);
-                                payloadData = subArr;
-                            } else {
-                                payloadData = serialized.toArray();
-                            }
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                plugin.getLogger().warning("Could not prepare model file " + sm.modelId + " for format 32. Sending raw data. Reason: " + e.getMessage());
-                e.printStackTrace();
-            }
-            byte[] encryptedPayload = rip.ysm.security.YsmCrypt.encryptServerCache(payloadData, SERVER_KEY, sm.hash1, sm.hash2);
-            state.transferQueue.add(new PendingTransfer(sm, encryptedPayload));
+            ensurePayloadAsync(sm);
+            state.transferQueue.add(new PendingTransfer(sm));
         }
+    }
+
+    /** Подготовка пакета модели; выполняется в фоновом потоке (см. ensurePayloadAsync). */
+    private byte[] prepareEncryptedPayload(ServerModel sm) throws Exception {
+        byte[] payloadData;
+        if (sm.data.length >= 4 && sm.data[0] == 'Y' && sm.data[1] == 'S' && sm.data[2] == 'M' && sm.data[3] == 'M') {
+            payloadData = Arrays.copyOfRange(sm.data, 4, sm.data.length);
+        } else {
+            // Fallback for legacy encrypted models that weren't compiled for some reason
+            byte[] decompressed = rip.ysm.security.YsmCrypt.decryptYsmFile(sm.data);
+            try (com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer deserializer = new com.elfmcys.yesstevemodel.resource.YSMBinaryDeserializer(decompressed, 32)) {
+                com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel rawModel = deserializer.deserializeKeepOpen();
+                deserializer.parseYSMFooter(rawModel);
+                payloadData = compileRawModel(rawModel);
+            }
+        }
+        return rip.ysm.security.YsmCrypt.encryptServerCache(payloadData, SERVER_KEY, sm.hash1, sm.hash2);
     }
 
     private int roundRobinIndex = 0;
     private int lastActiveCount = 0;
 
+    private int uploadPermissionTick = 0;
+
+    /**
+     * Право на загрузку клиент узнаёт из S2CVersionCheckPacket (51), который уходит при входе. Раз в секунду
+     * сверяем текущее право (bpm.upload, конфиг) с отправленным и при изменении шлём 51 повторно — после
+     * выдачи/снятия права не нужно перезаходить. Ответ клиента (52) после handshake игнорируется (см. 52 ниже).
+     */
+    private void refreshUploadPermissions() {
+        for (java.util.Map.Entry<UUID, PlayerSyncState> entry : sessions.entrySet()) {
+            PlayerSyncState state = entry.getValue();
+            if (state.step < 2 || state.lastUploadAllowed < 0) continue;
+            Player player = plugin.getServer().getPlayer(entry.getKey());
+            if (player == null || !player.isOnline()) continue;
+            if ((canUpload(player) ? 1 : 0) != state.lastUploadAllowed) {
+                sendVersionCheck(player);
+            }
+        }
+    }
+
     private void processNetworkQueues() {
         expireUploadSessions();
+        if (++uploadPermissionTick >= 20) {
+            uploadPermissionTick = 0;
+            refreshUploadPermissions();
+        }
+        if (++stateSyncTick >= STATE_SYNC_INTERVAL_TICKS) {
+            stateSyncTick = 0;
+            syncPlayerStates();
+        }
         globalTokens += globalBytesPerTick;
-        if (globalTokens > globalBytesPerTick * 20) globalTokens = globalBytesPerTick * 20;
+        if (globalTokens > globalBytesPerTick * BANDWIDTH_BURST_TICKS) globalTokens = globalBytesPerTick * BANDWIDTH_BURST_TICKS;
 
         java.util.List<java.util.Map.Entry<Player, PlayerSyncState>> activeStates = new java.util.ArrayList<>();
 
@@ -1458,7 +1748,7 @@ public class YsmSessionManager {
             
             PlayerSyncState state = entry.getValue();
             state.tokens += playerBytesPerTick;
-            if (state.tokens > playerBytesPerTick * 20) state.tokens = playerBytesPerTick * 20;
+            if (state.tokens > playerBytesPerTick * BANDWIDTH_BURST_TICKS) state.tokens = playerBytesPerTick * BANDWIDTH_BURST_TICKS;
             
             if (state.currentTransfer != null || !state.transferQueue.isEmpty()) {
                 activeStates.add(new java.util.AbstractMap.SimpleEntry<>(player, state));
@@ -1489,12 +1779,29 @@ public class YsmSessionManager {
                 
                 PendingTransfer pt = state.currentTransfer;
                 if (pt == null) continue;
+                if (pt.encryptedPayload == null) {
+                    if (pt.sm.payloadFailed) {
+                        plugin.getLogger().warning("Skipping model " + pt.sm.modelId + " for " + player.getName() + ": it could not be prepared.");
+                        state.currentTransfer = null;
+                        continue;
+                    }
+                    byte[] ready = pt.sm.encryptedPayload;
+                    if (ready == null) {
+                        ensurePayloadAsync(pt.sm);
+                        continue; // ещё готовится в фоне
+                    }
+                    pt.encryptedPayload = ready;
+                }
                 
                 int remaining = pt.encryptedPayload.length - pt.offset;
                 int sendSize = Math.min(32000, remaining);
                 
-                if (state.tokens < sendSize && state.tokens < playerBytesPerTick * 5 && sendSize == 32000) continue;
-                if (globalTokens < sendSize && globalTokens < globalBytesPerTick * 5 && sendSize == 32000) continue;
+                // Кусок уходит, пока запас положительный, и списывается целиком (запас может уйти в минус и
+                // вернётся в следующих тиках) — так лимит соблюдается и для хвостов, и для мелких моделей.
+                if (state.tokens <= 0 || globalTokens <= 0) continue;
+                // Канал игрока забит (медленная связь): не докладываем модели в память сервера впереди игровых
+                // пакетов и не тратим общий лимит — его получат остальные игроки.
+                if (!isChannelWritable(player, state)) continue;
                 
                 try {
                     int garbageLen = 16 + RANDOM.nextInt(48);
@@ -1531,11 +1838,114 @@ public class YsmSessionManager {
                         }
                     }
                 } catch (Exception e) {
-                    e.printStackTrace();
+                    plugin.getLogger().log(java.util.logging.Level.WARNING, "Failed to send model chunk to " + player.getName(), e);
                     state.currentTransfer = null;
                 }
             }
         }
+    }
+
+    private static volatile java.lang.reflect.Method craftGetHandle;
+    private static volatile java.lang.reflect.Field playerListenerField;
+    private static volatile java.lang.reflect.Field listenerConnectionField;
+    private static volatile java.lang.reflect.Field connectionChannelField;
+    private static volatile java.lang.reflect.Method channelIsWritable;
+    private static volatile boolean channelLookupFailed;
+
+    /** true, если канал игрока принимает данные или проверить это не удалось (тогда работают только лимиты). */
+    private boolean isChannelWritable(Player player, PlayerSyncState state) {
+        Object channel = playerChannel(player, state);
+        if (channel == null) return true;
+        try {
+            java.lang.reflect.Method m = channelIsWritable;
+            if (m == null) {
+                m = findChannelInterface(channel.getClass()).getMethod("isWritable");
+                channelIsWritable = m;
+            }
+            return (Boolean) m.invoke(channel);
+        } catch (Throwable t) {
+            channelLookupFailed = true;
+            plugin.getLogger().warning("Could not check player network channels (" + t
+                    + "); model transfers will use only the bandwidth limits.");
+            return true;
+        }
+    }
+
+    private static Class<?> findChannelInterface(Class<?> c) throws ClassNotFoundException {
+        return Class.forName("io.netty.channel.Channel", false, c.getClassLoader());
+    }
+
+    private static boolean isNettyChannel(Class<?> type) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            if (c.getName().equals("io.netty.channel.Channel")) return true;
+            for (Class<?> i : c.getInterfaces()) {
+                if (isNettyChannel(i)) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Netty-канал игрока: CraftPlayer#getHandle -> ServerPlayer.connection -> Connection.channel.
+     * Поля ищутся по типу, а не по имени, чтобы работать и на Mojang-маппингах (1.20.5+), и на Spigot-маппингах
+     * Paper 1.20.x (PlayerConnection/NetworkManager). Если найти не удалось, возвращает null и отправка идёт как
+     * раньше, только по лимитам скорости.
+     */
+    private Object playerChannel(Player player, PlayerSyncState state) {
+        Object cached = state.channel;
+        if (cached != null) return cached;
+        if (channelLookupFailed) return null;
+        try {
+            java.lang.reflect.Method getHandle = craftGetHandle;
+            if (getHandle == null) {
+                getHandle = player.getClass().getMethod("getHandle");
+                craftGetHandle = getHandle;
+            }
+            Object handle = getHandle.invoke(player);
+            java.lang.reflect.Field f1 = playerListenerField;
+            if (f1 == null) {
+                f1 = findFieldByType(handle.getClass(), t -> t.getSimpleName().equals("ServerGamePacketListenerImpl")
+                        || t.getSimpleName().equals("PlayerConnection"));
+                playerListenerField = f1;
+            }
+            Object listener = f1.get(handle);
+            if (listener == null) return null; // ещё не подключён
+            java.lang.reflect.Field f2 = listenerConnectionField;
+            if (f2 == null) {
+                f2 = findFieldByType(listener.getClass(), t -> t.getSimpleName().equals("Connection")
+                        || t.getSimpleName().equals("NetworkManager"));
+                listenerConnectionField = f2;
+            }
+            Object connection = f2.get(listener);
+            if (connection == null) return null;
+            java.lang.reflect.Field f3 = connectionChannelField;
+            if (f3 == null) {
+                f3 = findFieldByType(connection.getClass(), YsmSessionManager::isNettyChannel);
+                connectionChannelField = f3;
+            }
+            Object channel = f3.get(connection);
+            state.channel = channel;
+            return channel;
+        } catch (Throwable t) {
+            channelLookupFailed = true;
+            plugin.getLogger().warning("Could not access player network channels (" + t
+                    + "); model transfers will use only the bandwidth limits.");
+            return null;
+        }
+    }
+
+    private static java.lang.reflect.Field findFieldByType(Class<?> start, java.util.function.Predicate<Class<?>> typeMatches)
+            throws NoSuchFieldException {
+        for (Class<?> c = start; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Field field : c.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                if (typeMatches.test(field.getType())) {
+                    field.setAccessible(true);
+                    return field;
+                }
+            }
+        }
+        throw new NoSuchFieldException("no matching field in " + start.getName());
     }
 
     private void sendEncrypted(Player player, byte[] encryptedData) {
@@ -1565,12 +1975,10 @@ public class YsmSessionManager {
             outBuf.writeBoolean(false); // disabled
             
             PlayerSyncState subjectState = sessions.get(subject.getUniqueId());
-            String animationId = subjectState == null ? "" : subjectState.animationId;
 
-            // Embedded S2CSyncPlayerStatePacket
-            writeVarInt(outBuf, subject.getEntityId());
-            outBuf.writeShort(MODEL_SWITCH_FLAG);
-            writeString(outBuf, animationId);
+            // Embedded S2CSyncPlayerStatePacket: полная синхронизация (как у серверной части мода),
+            // чтобы новый наблюдатель сразу получил полёт/здоровье/еду/опыт/щит и molang-переменные.
+            writeFullPlayerState(outBuf, subject, subjectState);
             
             byte[] finalData = copyReadableBytes(outBuf);
 
@@ -1584,6 +1992,384 @@ public class YsmSessionManager {
             }
         } finally {
             outBuf.release(); // FIX: release ByteBuf to prevent off-heap memory leak
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Синхронизация состояния игрока (S2CSyncPlayerStatePacket, ID 21).
+    // Эффекты (флаг 4) передаются по числовому id из реестра MOB_EFFECT запущенного сервера (см. effectNetworkId);
+    // если id определить не удалось или самопроверка не прошла, эффекты не передаются вовсе.
+    // Ввод движения (флаги 128/512): на Paper 1.21.3+ из Player#getCurrentInput() (нажатые кнопки, через
+    // рефлексию — плагин собран под API 1.20.1); на старых ядрах не передаётся (клиент оценивает сам). Флаг 256 не шлётся.
+    // ---------------------------------------------------------------------------------------------
+
+    private static int stateFlying(Player p) { return p.isFlying() ? 1 : 0; }
+
+    // --- ввод движения -----------------------------------------------------------------------------
+    // Ванильный сервер не знает xxa/zza игрока: клиент 1.21.2+ шлёт только нажатые кнопки. Paper отдаёт их
+    // через Player#getCurrentInput() (1.21.3+). Расчёт повторяет LocalPlayer.applyInput клиента и мод
+    // (PlayerStateSynchronizer.movementInput): вектор кнопок, нормализация, *0.98, *0.2 при использовании
+    // предмета (не верхом), *скорость крадучись, «квадратная» коррекция диагоналей.
+    private static final Object INPUT_LOCK = new Object();
+    private static Boolean inputReady = null;
+    private static java.lang.reflect.Method getCurrentInput, inForward, inBackward, inLeft, inRight;
+    private static Object sneakingSpeedAttribute;
+
+    private static boolean movementInputAvailable() {
+        synchronized (INPUT_LOCK) {
+            if (inputReady != null) return inputReady;
+            boolean ok = false;
+            try {
+                getCurrentInput = Player.class.getMethod("getCurrentInput");
+                Class<?> in = getCurrentInput.getReturnType();
+                inForward = in.getMethod("isForward");
+                inBackward = in.getMethod("isBackward");
+                inLeft = in.getMethod("isLeft");
+                inRight = in.getMethod("isRight");
+                ok = true;
+            } catch (Throwable ignored) {
+                ok = false;
+            }
+            if (ok) {
+                try {
+                    sneakingSpeedAttribute = org.bukkit.Registry.ATTRIBUTE.get(org.bukkit.NamespacedKey.minecraft("sneaking_speed"));
+                } catch (Throwable ignored) {
+                    sneakingSpeedAttribute = null;
+                }
+            }
+            inputReady = ok;
+            org.bukkit.Bukkit.getLogger().info("[BPM] Movement input sync: " + (ok
+                    ? "enabled (Player#getCurrentInput)" : "disabled (needs Paper 1.21.3+)"));
+            return ok;
+        }
+    }
+
+    private static boolean inputKey(java.lang.reflect.Method m, Object input) throws ReflectiveOperationException {
+        return Boolean.TRUE.equals(m.invoke(input));
+    }
+
+    /** {strafe, forward} байтами пакета (-127..127); null, если ввод на этом сервере недоступен. */
+    private static int[] stateInput(Player p) {
+        if (!movementInputAvailable()) return null;
+        float x, z;
+        try {
+            Object input = getCurrentInput.invoke(p);
+            if (input == null) return new int[]{0, 0};
+            x = (inputKey(inLeft, input) ? 1f : 0f) - (inputKey(inRight, input) ? 1f : 0f);
+            z = (inputKey(inForward, input) ? 1f : 0f) - (inputKey(inBackward, input) ? 1f : 0f);
+        } catch (Throwable e) {
+            return new int[]{0, 0};
+        }
+        if (x == 0f && z == 0f) return new int[]{0, 0};
+        float scale = 0.98f / (float) Math.sqrt(x * x + z * z);
+        if (p.isHandRaised() && !p.isInsideVehicle()) scale *= 0.2f;
+        boolean crawling = p.getPose() == org.bukkit.entity.Pose.SWIMMING && !p.isSwimming();
+        if (p.isSneaking() || crawling) scale *= sneakingSpeed(p);
+        x *= scale;
+        z *= scale;
+        float length = (float) Math.sqrt(x * x + z * z);
+        if (length <= 0f) return new int[]{0, 0};
+        float dx = x / length, dz = z / length;
+        float squared = Math.min(length / Math.max(Math.abs(dx), Math.abs(dz)), 1f);
+        return new int[]{inputByte(dx * squared), inputByte(dz * squared)};
+    }
+
+    private static float sneakingSpeed(Player p) {
+        try {
+            if (sneakingSpeedAttribute instanceof org.bukkit.attribute.Attribute a) {
+                org.bukkit.attribute.AttributeInstance inst = p.getAttribute(a);
+                if (inst != null) return (float) inst.getValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0.3f;
+    }
+
+    private static int inputByte(float v) {
+        return Math.round(Math.max(-1f, Math.min(1f, v)) * 127f);
+    }
+
+    // --- id эффектов -------------------------------------------------------------------------------
+    // Клиент читает эффект как varint id из BuiltInRegistries.MOB_EFFECT (readById), неизвестный id ломает пакет.
+    // Поэтому id берётся из реестра самого сервера (Paper 1.20.5+ работает на мэппингах Mojang), а на старых
+    // ядрах — из устаревшего PotionEffectType#getId() (= id реестра + 1). Перед использованием способ
+    // проверяется на эффектах, чьи id одинаковы во всех версиях (speed=0, regeneration=9, wither=19).
+    private static final Object EFFECT_ID_LOCK = new Object();
+    private static Boolean effectIdsReady = null;
+    private static java.lang.reflect.Method effectHandleMethod;
+    private static Object mobEffectRegistry;
+    private static java.lang.reflect.Method registryGetId;
+    private static boolean effectIdsUseLegacy;
+
+    private static boolean effectIdsAvailable() {
+        synchronized (EFFECT_ID_LOCK) {
+            if (effectIdsReady != null) return effectIdsReady;
+            boolean ok = false;
+            try {
+                Class<?> bri = Class.forName("net.minecraft.core.registries.BuiltInRegistries");
+                mobEffectRegistry = bri.getField("MOB_EFFECT").get(null);
+                registryGetId = findMethod(mobEffectRegistry.getClass(), "getId", Object.class);
+                effectHandleMethod = findMethod(org.bukkit.potion.PotionEffectType.SPEED.getClass(), "getHandle");
+                effectIdsUseLegacy = false;
+                ok = registryGetId != null && effectHandleMethod != null && effectIdsSelfCheck();
+            } catch (Throwable ignored) {
+                ok = false;
+            }
+            if (!ok) {
+                effectIdsUseLegacy = true;
+                try {
+                    ok = effectIdsSelfCheck();
+                } catch (Throwable ignored) {
+                    ok = false;
+                }
+            }
+            effectIdsReady = ok;
+            org.bukkit.Bukkit.getLogger().info("[BPM] Effect sync: " + (ok
+                    ? (effectIdsUseLegacy ? "enabled (legacy PotionEffectType ids)" : "enabled (server registry ids)")
+                    : "disabled (could not resolve effect ids on this server)"));
+            return ok;
+        }
+    }
+
+    private static java.lang.reflect.Method findMethod(Class<?> c, String name, Class<?>... args) {
+        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = k.getMethod(name, args);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static boolean effectIdsSelfCheck() throws Exception {
+        return rawEffectId(org.bukkit.potion.PotionEffectType.SPEED) == 0
+                && rawEffectId(org.bukkit.potion.PotionEffectType.WITHER) == 19
+                && rawEffectId(org.bukkit.potion.PotionEffectType.REGENERATION) == 9;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int rawEffectId(org.bukkit.potion.PotionEffectType type) throws Exception {
+        if (type == null) return -1;
+        if (effectIdsUseLegacy) return type.getId() - 1;
+        Object handle = effectHandleMethod.invoke(type);
+        Object id = registryGetId.invoke(mobEffectRegistry, handle);
+        return id instanceof Integer i ? i : -1;
+    }
+
+    /** Текущие эффекты игрока: сетевой id -> amplifier+1. Пустая карта, если синхронизация эффектов недоступна. */
+    private static Map<Integer, Integer> stateEffects(Player p) {
+        if (!effectIdsAvailable()) return java.util.Collections.emptyMap();
+        Map<Integer, Integer> result = new java.util.TreeMap<>();
+        for (org.bukkit.potion.PotionEffect e : p.getActivePotionEffects()) {
+            try {
+                int id = rawEffectId(e.getType());
+                if (id >= 0) result.put(id, (int) (byte) (e.getAmplifier() + 1));
+            } catch (Throwable ignored) {
+            }
+            if (result.size() >= 255) break; // MAX_EFFECT_COUNT на клиенте = 256
+        }
+        return result;
+    }
+
+    private void writeEffects(ByteBuf out, Map<Integer, Integer> effects) {
+        writeVarInt(out, effects.size());
+        for (Map.Entry<Integer, Integer> e : effects.entrySet()) {
+            writeVarInt(out, e.getKey());
+            out.writeByte(e.getValue());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int stateMaxHealth(Player p) { return (int) p.getMaxHealth(); }
+
+    /**
+     * Флаг 1024 (ysm.in_shield_block_cooldown): как в YSM, true ~5 тиков после успешного блока щитом.
+     * Блок определяется по росту ванильной статистики DAMAGE_BLOCKED_BY_SHIELD (сервер начисляет её
+     * ровно при блоке, на всех версиях 1.20.1–26.x): вырос с прошлого прохода -> 1 на один проход (5 тиков).
+     */
+    private static int stateShield(Player p, PlayerSyncState state) {
+        int blocked;
+        try {
+            blocked = p.getStatistic(org.bukkit.Statistic.DAMAGE_BLOCKED_BY_SHIELD);
+        } catch (RuntimeException e) {
+            return 0;
+        }
+        boolean pulse = state.lastBlockedStat >= 0 && blocked > state.lastBlockedStat;
+        state.lastBlockedStat = blocked;
+        return pulse ? 1 : 0;
+    }
+
+    /** Пишет полную синхронизацию (entityId, flags, поля) в буфер. */
+    private void writeFullPlayerState(ByteBuf out, Player subject, PlayerSyncState subjectState) {
+        String animationId = subjectState == null ? "" : subjectState.animationId;
+        boolean hasMolang = subjectState != null && !subjectState.molangVars.isEmpty();
+        int flags = STATE_FULL_SYNC | STATE_FLYING | STATE_XP_LEVEL | STATE_FOOD | STATE_HEALTH
+                | STATE_MAX_HEALTH | STATE_SHIELD_COOLDOWN | MODEL_SWITCH_FLAG;
+        if (hasMolang) {
+            flags |= STATE_MOLANG_VARS;
+        }
+        boolean hasEffects = effectIdsAvailable();
+        if (hasEffects) {
+            flags |= STATE_EFFECTS;
+        }
+        int[] input = stateInput(subject);
+        if (input != null) {
+            flags |= STATE_STRAFE_INPUT | STATE_FORWARD_INPUT;
+        }
+        writeVarInt(out, subject.getEntityId());
+        out.writeShort(flags);
+        out.writeBoolean(subject.isFlying());
+        if (hasEffects) {
+            writeEffects(out, stateEffects(subject));
+        }
+        writeVarInt(out, subject.getLevel());
+        writeVarInt(out, subject.getFoodLevel());
+        writeVarInt(out, (int) subject.getHealth());
+        writeVarInt(out, stateMaxHealth(subject));
+        if (input != null) {
+            out.writeByte(input[0]);
+            out.writeByte(input[1]);
+        }
+        out.writeBoolean(subjectState != null && subjectState.lastShield == 1);
+        writeString(out, animationId);
+        if (hasMolang) {
+            writeMolangVars(out, subjectState.molangHashId, subjectState.molangVars);
+        }
+    }
+
+    private void writeMolangVars(ByteBuf out, int hashId, java.util.Map<String, Float> vars) {
+        out.writeInt(hashId);
+        writeVarInt(out, vars.size());
+        for (java.util.Map.Entry<String, Float> e : vars.entrySet()) {
+            writeString(out, e.getKey());
+            out.writeFloat(e.getValue());
+        }
+    }
+
+    /** Каждые STATE_SYNC_INTERVAL_TICKS тиков отправляет изменившиеся поля игрока ему самому и наблюдателям. */
+    private void syncPlayerStates() {
+        for (java.util.Map.Entry<UUID, PlayerSyncState> entry : sessions.entrySet()) {
+            PlayerSyncState state = entry.getValue();
+            if (state.step < 2) continue;
+            Player player = plugin.getServer().getPlayer(entry.getKey());
+            if (player == null || !player.isOnline()) continue;
+
+            int flying = stateFlying(player);
+            int level = player.getLevel();
+            int food = player.getFoodLevel();
+            int health = (int) player.getHealth();
+            int maxHealth = stateMaxHealth(player);
+            int shield = stateShield(player, state);
+            int[] input = stateInput(player);
+            Map<Integer, Integer> effects = stateEffects(player);
+            Map<Integer, Integer> effectDelta = null;
+            if (state.lastEffects == null) {
+                if (!effects.isEmpty()) effectDelta = effects;
+            } else if (!state.lastEffects.equals(effects)) {
+                effectDelta = new java.util.TreeMap<>();
+                for (Map.Entry<Integer, Integer> e : effects.entrySet()) {
+                    if (!e.getValue().equals(state.lastEffects.get(e.getKey()))) effectDelta.put(e.getKey(), e.getValue());
+                }
+                for (Integer gone : state.lastEffects.keySet()) {
+                    if (!effects.containsKey(gone)) effectDelta.put(gone, 0); // 0 = эффект снят
+                }
+            }
+
+            int flags = 0;
+            if (effectDelta != null && !effectDelta.isEmpty()) flags |= STATE_EFFECTS;
+            if (flying != state.lastFlying) flags |= STATE_FLYING;
+            if (level != state.lastLevel) flags |= STATE_XP_LEVEL;
+            if (food != state.lastFood) flags |= STATE_FOOD;
+            if (health != state.lastHealth) flags |= STATE_HEALTH;
+            if (maxHealth != state.lastMaxHealth) flags |= STATE_MAX_HEALTH;
+            if (shield != state.lastShield) flags |= STATE_SHIELD_COOLDOWN;
+            if (input != null && input[0] != state.lastStrafe) flags |= STATE_STRAFE_INPUT;
+            if (input != null && input[1] != state.lastForward) flags |= STATE_FORWARD_INPUT;
+            if (flags == 0) continue;
+
+            state.lastFlying = flying;
+            state.lastLevel = level;
+            state.lastFood = food;
+            state.lastHealth = health;
+            state.lastMaxHealth = maxHealth;
+            state.lastShield = shield;
+            if (input != null) {
+                state.lastStrafe = input[0];
+                state.lastForward = input[1];
+            }
+            state.lastEffects = effects;
+
+            ByteBuf out = Unpooled.buffer();
+            try {
+                out.writeByte(21); // S2CSyncPlayerStatePacket
+                writeVarInt(out, player.getEntityId());
+                out.writeShort(flags);
+                if ((flags & STATE_FLYING) != 0) out.writeBoolean(flying != 0);
+                if ((flags & STATE_EFFECTS) != 0) writeEffects(out, effectDelta);
+                if ((flags & STATE_XP_LEVEL) != 0) writeVarInt(out, level);
+                if ((flags & STATE_FOOD) != 0) writeVarInt(out, food);
+                if ((flags & STATE_HEALTH) != 0) writeVarInt(out, health);
+                if ((flags & STATE_MAX_HEALTH) != 0) writeVarInt(out, maxHealth);
+                if ((flags & STATE_STRAFE_INPUT) != 0) out.writeByte(input[0]);
+                if ((flags & STATE_FORWARD_INPUT) != 0) out.writeByte(input[1]);
+                if ((flags & STATE_SHIELD_COOLDOWN) != 0) out.writeBoolean(shield != 0);
+                broadcastToReadyPlayers(player, copyReadableBytes(out), true);
+            } finally {
+                out.release();
+            }
+        }
+    }
+
+    /**
+     * C2SCompleteFeedbackPacket (ID 15): int modelHashId, varint entityId, ubyte count, (utf key, float value)*.
+     * Принимаются только переменные самого отправителя; ретранслируются наблюдателям как дельта (флаг 4096)
+     * и сохраняются для полной синхронизации.
+     */
+    private void handleFeedback(Player player, PlayerSyncState state, ByteBuf buf) {
+        int hashId = buf.readInt();
+        int entityId = readVarInt(buf);
+        int count = buf.readUnsignedByte();
+        if (count > MAX_FEEDBACK_ENTRIES) {
+            throw new IllegalArgumentException("Invalid feedback entry count: " + count);
+        }
+        java.util.LinkedHashMap<String, Float> vars = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < count; i++) {
+            String key = readString(buf);
+            if (key.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_FEEDBACK_KEY_BYTES) {
+                throw new IllegalArgumentException("Feedback key too long");
+            }
+            float value = buf.readFloat();
+            if (Float.isFinite(value)) {
+                vars.put(key, value);
+            }
+        }
+        if (entityId != player.getEntityId() || vars.isEmpty()) {
+            return; // переменные чужих сущностей (например, горничных) плагин не обрабатывает
+        }
+        if (state.molangHashId != hashId) {
+            state.molangHashId = hashId;
+            state.molangVars.clear();
+        }
+        for (java.util.Map.Entry<String, Float> e : vars.entrySet()) {
+            if (state.molangVars.size() >= MAX_STORED_MOLANG_VARS && !state.molangVars.containsKey(e.getKey())) {
+                continue;
+            }
+            state.molangVars.put(e.getKey(), e.getValue());
+        }
+
+        ByteBuf out = Unpooled.buffer();
+        try {
+            out.writeByte(21); // S2CSyncPlayerStatePacket
+            writeVarInt(out, player.getEntityId());
+            out.writeShort(STATE_MOLANG_VARS);
+            writeMolangVars(out, hashId, vars);
+            // Отправителю не возвращаем: его клиент уже содержит эти значения.
+            broadcastToReadyPlayers(player, copyReadableBytes(out), false);
+        } finally {
+            out.release();
         }
     }
 }
