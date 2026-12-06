@@ -41,7 +41,8 @@ public class C2SRequestSwitchModelPacket {
         if (ctx.isServerSide()) {
             ctx.enqueueWork(() -> {
                 ServerPlayer sender = ctx.getSender();
-                if (sender != null && ServerConfig.CAN_SWITCH_MODEL.get()) {
+                if (sender != null && ServerConfig.CAN_SWITCH_MODEL.get()
+                        && com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.tryAcquire(sender, com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.Kind.SWITCH_MODEL)) {
                     handleCapability(message, sender);
                 }
             });

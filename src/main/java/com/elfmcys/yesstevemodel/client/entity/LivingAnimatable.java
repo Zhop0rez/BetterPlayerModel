@@ -34,6 +34,9 @@ public abstract class LivingAnimatable<T extends LivingEntity> extends GeoEntity
 
     public String currentTextureName;
 
+    /** Имя текстуры, выбранное игроком/сервером; не затирается временной (ленивой) моделью. */
+    private String requestedTextureName;
+
     private int textureIndex;
 
     private final Vector2f armorBoneOffset;
@@ -94,11 +97,13 @@ public abstract class LivingAnimatable<T extends LivingEntity> extends GeoEntity
     }
 
     public void setCurrentTexture(String str) {
+        this.requestedTextureName = str;
         this.currentTextureName = str;
         updateCurrentTexture();
     }
 
     public void initModelWithTexture(String str, String str2) {
+        this.requestedTextureName = str2;
         markModelInitialized();
         this.currentTextureName = str2;
         setModelId(str);
@@ -141,6 +146,7 @@ public abstract class LivingAnimatable<T extends LivingEntity> extends GeoEntity
     @Override
     public void resetModel() {
         super.resetModel();
+        this.requestedTextureName = null;
         this.currentTextureName = null;
         this.textureIndex = 0;
         this.forceDisabled = false;
@@ -183,13 +189,18 @@ public abstract class LivingAnimatable<T extends LivingEntity> extends GeoEntity
             if (map.isEmpty()) {
                 return;
             }
-            AbstractTexture abstractTexture = map.get(this.currentTextureName);
+            // Пока выбранная модель грузится лениво, вместо неё временно стоит встроенная модель со своими
+            // текстурами. Запрошенное имя не затираем: иначе после загрузки оно потеряно и выбирается первая
+            // текстура (у старых моделей это часто arrow.png — игрок «в текстуре стрелы»).
+            String wanted = this.requestedTextureName != null ? this.requestedTextureName : this.currentTextureName;
+            AbstractTexture abstractTexture = wanted == null ? null : map.get(wanted);
             if (abstractTexture != null) {
+                this.currentTextureName = wanted;
                 ((TexturedModelWrapper) getRenderShape()).setTexture(abstractTexture);
                 this.textureIndex = map.getValuesList().indexOf(abstractTexture);
             } else {
                 String defaultTextureName = getModelAssembly().getAnimationBundle().getDefaultTextureName();
-                AbstractTexture defaultTexture = map.get(defaultTextureName);
+                AbstractTexture defaultTexture = defaultTextureName == null ? null : map.get(defaultTextureName);
                 if (defaultTexture != null) {
                     this.currentTextureName = defaultTextureName;
                     ((TexturedModelWrapper) getRenderShape()).setTexture(defaultTexture);

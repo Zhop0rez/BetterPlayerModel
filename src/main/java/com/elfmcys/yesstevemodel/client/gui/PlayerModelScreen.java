@@ -544,9 +544,10 @@ public class PlayerModelScreen extends Screen implements IGuiWidget {
         Objects.requireNonNull(this.font);
         GuiGraphicsExtractor.text(font, str, iWidth, pageY - (9 / 2), 0xFFF3F3E0);
         String renderer = (NativeLibLoader.isLoaded() && !GeneralConfig.USE_COMPATIBILITY_RENDERER.get()) ? "SIMD" : "Fallback";
-        if(renderer.equals("SIMD") && GpuCapability.isAvailable() && GeneralConfig.USE_GPU_RENDERER.get()) {
-            renderer = "GPU";
-        }
+        // GPU-путь отключён на 26.3, метка "GPU" больше не показывается.
+        // if(renderer.equals("SIMD") && GpuCapability.isAvailable() && GeneralConfig.USE_GPU_RENDERER.get()) {
+        //     renderer = "GPU";
+        // }
         String strVersionString = Platform.getMod(YesSteveModel.MOD_ID).getVersion();
         GuiGraphicsExtractor.pose().pushMatrix();
         GuiGraphicsExtractor.pose().translate(0.0f, 0.0f);

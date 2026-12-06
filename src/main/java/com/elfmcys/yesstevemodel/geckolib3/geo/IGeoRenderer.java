@@ -44,19 +44,20 @@ public interface IGeoRenderer<T extends AnimatableEntity<?>> {
             animatable.resetAnimationState();
             boolean previewContext =
                     ModelPreviewRenderer.isPreview() || ModelPreviewRenderer.isExtraPlayer();
-            if (!previewContext
-                    && !ModelPreviewRenderer.isFirstPerson()
-                    && !rip.ysm.compat.oculus.OculusCompat.isShaderPackInUse()
-                    && rip.ysm.gpu.pearl.PearlCollectorGpuPath.trySubmit(
-                            animatable, collector, poseStack.last(), model.getGeoModel(), model.getMatrixData(), model.getAbsPivotData(),
-                            0, i2, f2, f3, f4, f5, textureLocation, model.getGeoModel().isTranslucentTexture(i))) {
-                setCurrentModelRenderCycle(EModelRenderCycle.REPEATED);
-                return;
-            }
-            // The CPU fallback executes from the collector later in the frame, so
-            // it needs stable animation snapshots.  The Vulkan path above consumes
-            // the live arrays synchronously and therefore avoids these per-frame
-            // allocations/copies entirely.
+            // Vulkan GPU-скиннинг (rip.ysm.gpu.pearl) отключён: на 26.3 он не доведён,
+            // а палитры костей копились в TextureManager без освобождения. Рендер идёт
+            // только через CPU-путь ниже.
+            // if (!previewContext
+            //         && !ModelPreviewRenderer.isFirstPerson()
+            //         && !rip.ysm.compat.oculus.OculusCompat.isShaderPackInUse()
+            //         && rip.ysm.gpu.pearl.PearlCollectorGpuPath.trySubmit(
+            //                 animatable, collector, poseStack.last(), model.getGeoModel(), model.getMatrixData(), model.getAbsPivotData(),
+            //                 0, i2, f2, f3, f4, f5, textureLocation, model.getGeoModel().isTranslucentTexture(i))) {
+            //     setCurrentModelRenderCycle(EModelRenderCycle.REPEATED);
+            //     return;
+            // }
+            // The CPU path executes from the collector later in the frame, so
+            // it needs stable animation snapshots.
             float[] matrixData = Arrays.copyOf(model.getMatrixData(), model.getMatrixData().length);
             float[] absPivotData = Arrays.copyOf(model.getAbsPivotData(), model.getAbsPivotData().length);
             collector.submitCustomGeometry(poseStack, renderType, (pose, buffer) ->

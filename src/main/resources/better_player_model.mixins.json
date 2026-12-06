@@ -30,6 +30,8 @@
   ],
   "mixins": [
     "common.EntityMixin",
+    "common.LivingEntitySwingStateAccessor",
+    "common.SwingStateAccessor",
     "AbstractArrowEntityMixin",
     "ConnectionAccessor",
     "ProjectileEntityMixin",

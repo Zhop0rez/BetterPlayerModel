@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.client;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import java.lang.reflect.Field;
@@ -39,7 +40,7 @@ public class ScreenFixer {
                     setScreenOld.invoke(mc, screen);
                 } catch (Exception exc) {
                     com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.error("ScreenFixer.setScreen failed completely!", exc);
-                    exc.printStackTrace();
+                    YesSteveModel.LOGGER.error("[BPM] Unexpected error", exc);
                 }
             }
         }

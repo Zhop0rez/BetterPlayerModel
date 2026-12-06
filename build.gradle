@@ -69,6 +69,8 @@ tasks.withType(JavaCompile).configureEach {
     it.exclude("net/minecraft/**")
     it.exclude("net/fabricmc/**")
     it.exclude("com/mojang/**")
+    // Vulkan GPU-скиннинг (pearl) отключён на 26.3: пакет не компилируется, рендер только на CPU.
+    it.exclude("rip/ysm/gpu/pearl/**")
 }
 
 java {

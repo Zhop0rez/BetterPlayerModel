@@ -9,7 +9,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import rip.ysm.gpu.pearl.PearlGpuPath;
+// import rip.ysm.gpu.pearl.PearlGpuPath; // Vulkan-путь отключён
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.Minecraft;
@@ -66,10 +66,11 @@ public final class GpuRenderPath {
             boolean translucentTexture
     ) {
         if (!GpuCapability.isAvailable()) return false;
-        if (PearlGpuPath.debugEnabled()) {
-            PearlGpuPath.scheduleDebugRender(model, pose, boneParams, stateBuffer, packedLight, packedOverlay,
-                    r, g, b, a, textureLocation, translucentTexture);
-        }
+        // Vulkan pearl debug harness отключён вместе с пакетом rip.ysm.gpu.pearl.
+        // if (PearlGpuPath.debugEnabled()) {
+        //     PearlGpuPath.scheduleDebugRender(model, pose, boneParams, stateBuffer, packedLight, packedOverlay,
+        //             r, g, b, a, textureLocation, translucentTexture);
+        // }
         if (!BoneSkinShader.ensureCompiled()) return false;
         if (model.bakedBones == null || model.bakedBones.isEmpty()) return false;
         stateCache.invalidate();
