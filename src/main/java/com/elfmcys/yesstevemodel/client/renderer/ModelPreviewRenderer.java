@@ -140,9 +140,11 @@ public final class ModelPreviewRenderer {
     }
 
     /**
-     * GUI APIs do not consistently pass tick interpolation as their render
-     * argument. Read it from this version's game timer so preview poses can be
-     * evaluated on every rendered frame.
+     * MC 26.2 passes {@code DeltaTracker#getGameTimeDeltaTicks()} to screen
+     * extraction. That value is the duration of the current frame, not the
+     * interpolation progress within the current game tick expected by the YSM
+     * animation code. Reading the interpolation explicitly keeps GUI previews
+     * animated at the render frame rate instead of effectively at 20 TPS.
      */
     private static float getGuiAnimationPartialTick() {
         float partialTick = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false);

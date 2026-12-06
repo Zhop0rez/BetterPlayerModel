@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.client.entity;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.client.ClientModelManager;
 import com.elfmcys.yesstevemodel.audio.*;
 import com.elfmcys.yesstevemodel.geckolib3.geo.render.built.GeoModel;
@@ -134,6 +135,11 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
                 }
             }
             if (shouldRebuild) {
+                // A lazy fallback may temporarily have no animation bundle
+                // during disconnect/reconnect; do not build a wrapper for it.
+                if (assembly.getAnimationBundle() == null) {
+                    return;
+                }
                 this.renderShape = buildRenderShape(assembly, false);
             }
         }, () -> {
@@ -156,6 +162,9 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
                 }
             }
             if (shouldRebuild) {
+                if (modelAssembly.getAnimationBundle() == null) {
+                    return;
+                }
                 this.renderShape = buildRenderShape(modelAssembly, true);
             }
         });
@@ -282,7 +291,7 @@ public abstract class GeoEntity<T extends Entity> extends AnimatableEntity<T> {
                 UnsafeUtil.getUnsafe().loadFence();
             } catch (InterruptedException e) {
             } catch (Throwable th) {
-                th.printStackTrace();
+                YesSteveModel.LOGGER.error("[BPM] Unexpected error", th);
             }
             this.modelFuture = null;
             return event;

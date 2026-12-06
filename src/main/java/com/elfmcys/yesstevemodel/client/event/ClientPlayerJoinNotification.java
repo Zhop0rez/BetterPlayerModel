@@ -44,6 +44,8 @@ public final class ClientPlayerJoinNotification {
             ClientModelManager.resetSync();
         }
         com.elfmcys.yesstevemodel.capability.PlayerCapability.clearAll();
+        com.elfmcys.yesstevemodel.capability.fabric.client.ProjectileCapabilityClientStore.clear();
+        com.elfmcys.yesstevemodel.capability.fabric.client.VehicleCapabilityClientStore.clear();
     }
 
     public static void tick() {

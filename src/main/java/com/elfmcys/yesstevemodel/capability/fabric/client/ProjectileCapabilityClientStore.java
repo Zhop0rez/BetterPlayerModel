@@ -19,6 +19,10 @@ public final class ProjectileCapabilityClientStore {
         return Optional.of(STORE.computeIfAbsent(projectile.getUUID(), uuid -> new ProjectileCapability(projectile)));
     }
 
+    public static void remove(UUID uuid) {
+        STORE.remove(uuid);
+    }
+
     public static void clear() {
         STORE.clear();
     }

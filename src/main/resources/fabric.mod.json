@@ -34,9 +34,6 @@
     "java": ">=21",
     "fabric-api": "*"
   },
-  "suggests": {
-    "another-mod": "*"
-  },
   "custom": {
     "cardinal-components": [
       "better_player_model:star_models",

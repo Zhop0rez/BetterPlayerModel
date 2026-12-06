@@ -74,6 +74,10 @@ public final class BlurStack {
 
     public static void flush(GuiGraphicsExtractor graphics) {
         if (regions.isEmpty()) return;
+        if (!GpuCompat.isGl()) {
+            regions.clear();
+            return;
+        }
         if (!BlurShader.ensureCompiled()) {
             regions.clear();
             return;

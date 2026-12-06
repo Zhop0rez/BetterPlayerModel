@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.resource;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -102,10 +103,19 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 if (Files.exists(target) && Files.isRegularFile(target)) {
                     long size = Files.size(target);
                     validateResourceSize(size, normalizedPath);
-                    data = Files.readAllBytes(target);
+                    data = readBounded(target);
                 }
             } else {
                 data = inMemoryFiles.get(normalizedPath);
+                if (data != null) {
+                    validateResourceSize(data.length, normalizedPath);
+                }
+            }
+
+            // Accept one wrapper folder in legacy ZIPs (for example,
+            // bee/main.json), but never guess when two entries match.
+            if (data == null) {
+                data = findUniqueNestedResource(normalizedPath);
                 if (data != null) {
                     validateResourceSize(data.length, normalizedPath);
                 }
@@ -118,9 +128,34 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return data;
 
         } catch (Exception e) {
-            System.err.println("[BPM] Warning: Failed to read resource: " + relativePath);
+            YesSteveModel.LOGGER.warn("[BPM] Failed to read resource {}: {}", relativePath, e.toString());
         }
         return null;
+    }
+
+    private byte[] findUniqueNestedResource(String normalizedPath) throws IOException {
+        String suffix = "/" + normalizedPath;
+        if (inMemoryFiles != null) {
+            byte[] match = null;
+            for (Map.Entry<String, byte[]> entry : inMemoryFiles.entrySet()) {
+                String key = entry.getKey().replace('\\', '/');
+                if (!key.endsWith(suffix)) continue;
+                if (match != null) return null;
+                match = entry.getValue();
+            }
+            return match;
+        }
+
+        Path match = null;
+        try (Stream<Path> stream = Files.walk(rootPath)) {
+            for (Path path : (Iterable<Path>) stream.filter(Files::isRegularFile)::iterator) {
+                String relative = rootPath.relativize(path).toString().replace('\\', '/');
+                if (!relative.endsWith(suffix)) continue;
+                if (match != null) return null;
+                match = path;
+            }
+        }
+        return match == null ? null : readBounded(match);
     }
 
     public RawYsmModel deserialize() {
@@ -175,6 +210,21 @@ public class YSMFolderDeserializer implements AutoCloseable {
             return null;
         }
         return normalized.toString().replace('\\', '/');
+    }
+
+    /**
+     * Читает файл не больше MAX_RESOURCE_BYTES. Для ZIP (zipfs) размер из Files.size()
+     * берётся из центрального каталога архива и может быть подделан, а
+     * Files.readAllBytes читает фактический поток распаковки целиком (zip-бомба).
+     */
+    private static byte[] readBounded(Path path) throws IOException {
+        try (java.io.InputStream in = Files.newInputStream(path)) {
+            byte[] data = in.readNBytes((int) MAX_RESOURCE_BYTES + 1);
+            if (data.length > MAX_RESOURCE_BYTES) {
+                throw new IOException("Model resource is too large: " + path);
+            }
+            return data;
+        }
     }
 
     private void validateResourceSize(long size, String path) throws IOException {
@@ -953,7 +1003,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                     }
                 });
             } catch (IOException e) {
-                System.err.println("[BPM] Warning: Failed to scan global resources. " + e.getMessage());
+                YesSteveModel.LOGGER.warn("[BPM] Failed to scan global resources: {}", e.toString());
             }
         }
     }
@@ -1157,24 +1207,24 @@ public class YSMFolderDeserializer implements AutoCloseable {
         List<String> pngFiles = new ArrayList<>();
         if (inMemoryFiles != null) {
             for (String pathKey : inMemoryFiles.keySet()) {
-                if (pathKey.endsWith(".png") && !pathKey.contains("/")) {
+                if (pathKey.endsWith(".png")) {
                     pngFiles.add(pathKey);
                 }
             }
         } else {
-            try (Stream<Path> stream = Files.list(rootPath)) {
+            try (Stream<Path> stream = Files.walk(rootPath)) {
                 stream.filter(Files::isRegularFile).forEach(path -> {
-                    String fileName = path.getFileName().toString();
-                    if (fileName.endsWith(".png")) {
-                        pngFiles.add(fileName);
+                    String relativePath = rootPath.relativize(path).toString().replace('\\', '/');
+                    if (relativePath.endsWith(".png")) {
+                        pngFiles.add(relativePath);
                     }
                 });
-            } catch (IOException e) { e.printStackTrace(); }
+            } catch (IOException e) { YesSteveModel.LOGGER.error("[BPM] Unexpected error", e); }
         }
 
         boolean hasMainTexture = false;
         for (String texName : pngFiles) {
-            if (!texName.equals("arrow.png")) {
+            if (!extractFileName(texName).equals("arrow")) {
                 hasMainTexture = true;
                 break;
             }
@@ -1185,7 +1235,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         }
 
         byte[] arrowData = readResource("arrow.json");
-        if (arrowData != null && !pngFiles.contains("arrow.png")) {
+        if (arrowData != null && pngFiles.stream().noneMatch(texName -> extractFileName(texName).equals("arrow"))) {
             throw new RuntimeException("arrow.json is present but arrow.png is missing.");
         }
 
@@ -1196,8 +1246,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
                 JsonObject infoObj = JsonParser.parseString(new String(infoData, StandardCharsets.UTF_8)).getAsJsonObject();
                 parseLegacyMetadata(infoObj, true);
             } catch (Exception e) {
-                System.err.println("Failed to parse info.json");
-                e.printStackTrace();
+                YesSteveModel.LOGGER.warn("[BPM] Failed to parse info.json", e);
             }
         }
 
@@ -1205,7 +1254,7 @@ public class YSMFolderDeserializer implements AutoCloseable {
         model.mainEntity.armModel = parseGeometry(armData, 2);
 
         for (String texName : pngFiles) {
-            if (texName.equals("arrow.png")) continue;
+            if (extractFileName(texName).equals("arrow")) continue;
             byte[] texData = readResource(texName);
             if (texData != null) {
                 ImageMeta meta = parseImageMeta(texData, texName);

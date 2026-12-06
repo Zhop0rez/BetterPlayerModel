@@ -9,11 +9,11 @@ public abstract class AnimationPoint {
     /**
      * Playback progress of the current keyframe
      */
-    public final float currentTick;
+    public float currentTick;
     /**
      * Total length of the current keyframe
      */
-    public final float totalTick;
+    public float totalTick;
     /**
      * Molang context related to the animation controller
      */

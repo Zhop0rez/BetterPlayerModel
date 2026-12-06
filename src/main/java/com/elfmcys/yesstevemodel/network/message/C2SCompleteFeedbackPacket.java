@@ -23,6 +23,9 @@ public record C2SCompleteFeedbackPacket(FeedbackData feedbackData) {
     public static void handle(C2SCompleteFeedbackPacket message, PacketContext ctx) {
         if (ctx.isServerSide() && ctx.getSender() != null) {
             ServerPlayer sender = ctx.getSender();
+            if (!com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.tryAcquire(sender, com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter.Kind.FEEDBACK)) {
+                return;
+            }
             ctx.enqueueWork(() -> handleOnServer(message, sender, (ServerLevel) sender.level()));
         }
     }

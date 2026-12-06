@@ -45,7 +45,6 @@ dependencies {
     include "com.electronwill.night-config:core:3.8.3"
     implementation "com.electronwill.night-config:toml:3.8.3"
     include "com.electronwill.night-config:toml:3.8.3"
-    compileOnly "com.terraformersmc:modmenu:15.0.0"
     
     implementation "com.github.TartaricAlkaline:ImageStream:-SNAPSHOT"
     include "com.github.TartaricAlkaline:ImageStream:-SNAPSHOT"
@@ -81,18 +80,20 @@ java {
 	targetCompatibility = JavaVersion.VERSION_25
 }
 
-tasks.matching { it.name == 'sourcesJar' || it.name == 'remapSourcesJar' }.configureEach {
+tasks.named('sourcesJar') {
     enabled = false
 }
 
+tasks.matching { it.name == 'remapSourcesJar' }.configureEach {
+    enabled = false
+}
 
 tasks.withType(Jar).configureEach {
     exclude("net/minecraft/**")
     exclude("net/fabricmc/**")
     exclude("com/mojang/**")
     
-    exclude('net/irisshaders/**')
-    exclude('natives/**')
+    exclude("net/irisshaders/**")
 }
 
 loom {

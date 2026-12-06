@@ -21,9 +21,12 @@ public class GeckoLibCache {
 
     private static final ConcurrentLinkedQueue<MolangParser> PARSER_POOL = new ConcurrentLinkedQueue<>();
 
-    private static final Map<String, Object> EXTRA_BINDING = new HashMap<>();
+    // Ленивая инициализация теперь потокобезопасна: модели собираются параллельно
+    // (LazyModelAssembly / загрузчик), а обычный HashMap с проверкой isEmpty()
+    // мог инициализироваться дважды или отдать частично заполненную карту.
+    private static volatile Map<String, Object> EXTRA_BINDING;
 
-    private static final Map<String, Object> bindings = new HashMap<>();
+    private static volatile Map<String, Object> bindings;
 
     private static final Pattern ROAMING_VAR_PATTERN = Pattern.compile("^([;\\s]*(v|variable)\\.roaming\\.[A-Za-z0-9_]+\\s*=[^;]+[;\\s]*)+$", 2);
 
@@ -49,29 +52,64 @@ public class GeckoLibCache {
         }
     }
 
-    private static MolangParser createMolangParser() {
-        if (EXTRA_BINDING.isEmpty()) {
-            try {
-                EXTRA_BINDING.put("ysm", YSMBinding.INSTANCE.get());
-                EXTRA_BINDING.put("ctrl", CtrlBinding.INSTANCE.get());
-                EXTRA_BINDING.put("tlm", TLMBinding.INSTANCE.get());
-                EXTRA_BINDING.put("args", ArgsVariable.INSTANCE);
-            } catch (ConcurrentException e) {
-                throw new RuntimeException(e);
+    private static Map<String, Object> extraBindings() {
+        Map<String, Object> extra = EXTRA_BINDING;
+        if (extra == null) {
+            synchronized (GeckoLibCache.class) {
+                extra = EXTRA_BINDING;
+                if (extra == null) {
+                    HashMap<String, Object> map = new HashMap<>();
+                    try {
+                        map.put("ysm", YSMBinding.INSTANCE.get());
+                        map.put("ctrl", CtrlBinding.INSTANCE.get());
+                        map.put("tlm", TLMBinding.INSTANCE.get());
+                        map.put("args", ArgsVariable.INSTANCE);
+                    } catch (ConcurrentException e) {
+                        throw new RuntimeException(e);
+                    }
+                    extra = java.util.Collections.unmodifiableMap(map);
+                    EXTRA_BINDING = extra;
+                }
             }
         }
-        HashMap<String, Object> map = new HashMap<>(EXTRA_BINDING);
+        return extra;
+    }
+
+    private static MolangParser createMolangParser() {
+        HashMap<String, Object> map = new HashMap<>(extraBindings());
         map.put("fn", new FnBinding());
         return new MolangParser(map);
     }
 
-    public static Map<String, Object> getGlobalBindings() {
-        if (bindings.isEmpty()) {
-            bindings.putAll(EXTRA_BINDING);
-            bindings.put("math", MathBinding.INSTANCE);
-            bindings.put("q", QueryBinding.INSTANCE);
+    /**
+     * Парсит выражение пулом парсеров и всегда возвращает парсер обратно.
+     * Раньше YSMClientMapper брал парсер и не возвращал его, поэтому на каждое
+     * выражение модели создавался новый парсер с копией карты биндингов.
+     */
+    public static IValue parseExpression(String molangExpression, boolean isScript) {
+        MolangParser parser = getMolangParser();
+        try {
+            return parser.parseExpression(molangExpression, isScript);
+        } finally {
+            releaseParser(parser);
         }
-        return bindings;
+    }
+
+    public static Map<String, Object> getGlobalBindings() {
+        Map<String, Object> result = bindings;
+        if (result == null) {
+            synchronized (GeckoLibCache.class) {
+                result = bindings;
+                if (result == null) {
+                    HashMap<String, Object> map = new HashMap<>(extraBindings());
+                    map.put("math", MathBinding.INSTANCE);
+                    map.put("q", QueryBinding.INSTANCE);
+                    result = java.util.Collections.unmodifiableMap(map);
+                    bindings = result;
+                }
+            }
+        }
+        return result;
     }
 
     public static boolean isRoamingVariableAssignment(String str) {

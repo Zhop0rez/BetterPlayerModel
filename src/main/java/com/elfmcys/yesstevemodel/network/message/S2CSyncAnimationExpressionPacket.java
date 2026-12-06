@@ -42,7 +42,11 @@ public class S2CSyncAnimationExpressionPacket {
     public static void handleCapability(S2CSyncAnimationExpressionPacket message, PacketContext ctx) {
         if (ctx.isClientSide()) {
             ctx.enqueueWork(() -> {
-                PlayerCapability.get(Minecraft.getInstance().level.getEntity(message.entityId)).ifPresent(cap -> cap.executeAnimationExpression(message.floatData));
+                var level = Minecraft.getInstance().level;
+                if (level == null) {
+                    return;
+                }
+                PlayerCapability.get(level.getEntity(message.entityId)).ifPresent(cap -> cap.executeAnimationExpression(message.floatData));
             });
         }
     }
