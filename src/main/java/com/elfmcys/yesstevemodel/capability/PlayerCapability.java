@@ -37,6 +37,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Optional;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -62,6 +63,35 @@ public final class PlayerCapability extends CustomPlayerEntity {
         }
         STORE.put(uuid, fresh);
         return Optional.of(fresh);
+    }
+
+    /** Время выгрузки сущности (мс) или 0, пока сущность в мире. */
+    private volatile long unloadedAtMs;
+
+    /**
+     * Сущность игрока выгружена клиентом. Запись не удаляется сразу: при респавне/смене измерения
+     * новая сущность с тем же UUID наследует состояние через copyFrom. Удаляет её pruneUnloaded.
+     */
+    public static void onEntityUnload(Player player) {
+        PlayerCapability existing = STORE.get(player.getUUID());
+        if (existing != null && existing.entity == player) {
+            existing.unloadedAtMs = System.currentTimeMillis();
+        }
+    }
+
+    /**
+     * Удаляет записи игроков, которые были выгружены дольше graceMs назад и не вернулись.
+     * Раньше STORE чистился только при отключении от сервера и рос на больших серверах.
+     */
+    public static void pruneUnloaded(long graceMs) {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<UUID, PlayerCapability> entry : STORE.entrySet()) {
+            PlayerCapability cap = entry.getValue();
+            long unloadedAt = cap.unloadedAtMs;
+            if (unloadedAt > 0 && now - unloadedAt > graceMs && STORE.remove(entry.getKey(), cap)) {
+                cap.clearModel();
+            }
+        }
     }
 
     public static void clearAll() {

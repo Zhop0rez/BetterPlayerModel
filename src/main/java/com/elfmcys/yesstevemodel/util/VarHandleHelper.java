@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.util;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Optional;
@@ -9,7 +10,7 @@ public class VarHandleHelper {
         try {
             return Optional.of(MethodHandles.privateLookupIn(cls, MethodHandles.lookup()).findVarHandle(cls, str, cls2));
         } catch (IllegalAccessException | NoSuchFieldException e) {
-            e.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
             return Optional.empty();
         }
     }

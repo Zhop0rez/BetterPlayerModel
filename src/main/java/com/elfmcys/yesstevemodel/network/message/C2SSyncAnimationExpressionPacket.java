@@ -1,6 +1,7 @@
 package com.elfmcys.yesstevemodel.network.message;
 
 import com.elfmcys.yesstevemodel.network.NetworkHandler;
+import com.elfmcys.yesstevemodel.network.ServerPacketRateLimiter;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerPlayer;
@@ -38,6 +39,9 @@ public class C2SSyncAnimationExpressionPacket {
     public static void handle(C2SSyncAnimationExpressionPacket message, PacketContext ctx) {
         ServerPlayer sender = ctx.getSender();
         if (ctx.isServerSide() && sender != null) {
+            if (!ServerPacketRateLimiter.tryAcquire(sender, ServerPacketRateLimiter.Kind.SYNC_EXPRESSION)) {
+                return;
+            }
             ctx.enqueueWork(() -> NetworkHandler.sendToTrackingEntityAndSelf(new S2CSyncAnimationExpressionPacket(sender.getId(), message.floatData), sender));
         }
     }

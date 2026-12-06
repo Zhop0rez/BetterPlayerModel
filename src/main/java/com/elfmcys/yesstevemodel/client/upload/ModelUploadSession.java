@@ -268,7 +268,7 @@ public final class ModelUploadSession {
             int end = Math.min(nextOffset + chunkSize, data.length);
             byte[] slice = Arrays.copyOfRange(data, nextOffset, end);
             NetworkHandler.sendToServer(new C2SModelUploadChunkPacket(uploadId, nextOffset, slice));
-            com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.info("[BPM-NET] CLIENT: Uploaded chunk offset {}/{} ({} bytes) for upload ID {}", nextOffset, data.length, slice.length, uploadId);
+            com.elfmcys.yesstevemodel.YesSteveModel.LOGGER.debug("[BPM-NET] CLIENT: Uploaded chunk offset {}/{} ({} bytes) for upload ID {}", nextOffset, data.length, slice.length, uploadId);
             nextOffset = end;
         }
         if (nextOffset >= data.length) {

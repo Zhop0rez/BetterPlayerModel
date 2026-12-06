@@ -1,5 +1,6 @@
 package com.elfmcys.yesstevemodel.resource;
 
+import com.elfmcys.yesstevemodel.YesSteveModel;
 import com.elfmcys.yesstevemodel.resource.pojo.RawYsmModel;
 import rip.ysm.security.YSMByteBuf;
 import io.netty.buffer.Unpooled;
@@ -575,7 +576,7 @@ public class YSMBinarySerializer {
             ImageIO.write(img, "PNG", baos);
             return baos.toByteArray();
         } catch (IOException e) {
-            e.printStackTrace();
+            YesSteveModel.LOGGER.error("[BPM] Unexpected error", e);
             return rgbaData;
         }
     }

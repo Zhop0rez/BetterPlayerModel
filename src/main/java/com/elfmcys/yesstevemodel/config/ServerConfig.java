@@ -21,6 +21,8 @@ public class ServerConfig {
 
     public static ModConfigSpec.BooleanValue ALLOW_MODEL_UPLOAD;
 
+    public static ModConfigSpec.IntValue MODEL_UPLOAD_PERMISSION_LEVEL;
+
     public static ModConfigSpec.IntValue MODEL_UPLOAD_MAX_MB;
 
     public static ModConfigSpec.IntValue MODEL_UPLOAD_CHUNKS_PER_TICK;
@@ -48,6 +50,8 @@ public class ServerConfig {
         CAN_SWITCH_MODEL = builder.define("CanSwitchModel", true);
         builder.comment("Whether clients are allowed to upload .ysm files into the server custom model folder");
         ALLOW_MODEL_UPLOAD = builder.define("AllowModelUpload", true);
+        builder.comment("Minimum permission level required to upload models (0 = everyone, 2 = operators, 4 = owner only)");
+        MODEL_UPLOAD_PERMISSION_LEVEL = builder.defineInRange("ModelUploadPermissionLevel", 2, 0, 4);
         builder.comment("Maximum size of a single uploaded .ysm file, in MiB");
         MODEL_UPLOAD_MAX_MB = builder.defineInRange("ModelUploadMaxMiB", 128, 1, 512);
         builder.comment("How many upload chunks a client may send per tick");
